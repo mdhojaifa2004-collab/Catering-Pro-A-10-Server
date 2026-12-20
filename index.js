@@ -140,8 +140,79 @@ async function run() {
     });
 
     // ---------------------------------------------------------
-    // Task 3: Advanced Analytics (MongoDB Aggregation)
+    // Task 3: Advanced Analytics & Admin Overview (MongoDB)
     // ---------------------------------------------------------
+    app.get('/api/admin/overview', verifyToken, verifyRole(['admin']), async (req, res) => {
+      const users = await usersCollection.find({}).toArray();
+      const packages = await packagesCollection.find({}).toArray();
+      const bookings = await bookingsCollection.find({}).sort({ createdAt: -1 }).toArray();
+
+      const customers = users.filter(u => u.role === 'customer' || !u.role);
+      const managers = users.filter(u => u.role === 'manager');
+
+      const paidBookings = bookings.filter(b => b.paymentStatus === 'Paid' || b.paymentStatus === 'successful' || b.paymentStatus === 'Paid');
+      const revenueReceived = paidBookings.reduce((sum, b) => sum + (b.totalAmount || 0), 0);
+      const completedEvents = bookings.filter(b => (b.status || '').toLowerCase() === 'completed').length;
+
+      const statusCounts = {};
+      bookings.forEach(b => {
+        const st = (b.status || 'pending').toLowerCase();
+        statusCounts[st] = (statusCounts[st] || 0) + 1;
+      });
+
+      const packageCounts = {};
+      bookings.forEach(b => {
+        if (b.packageName) {
+          packageCounts[b.packageName] = (packageCounts[b.packageName] || 0) + 1;
+        }
+      });
+
+      const popularPackages = Object.entries(packageCounts)
+        .map(([name, count]) => {
+          const pkg = packages.find(p => p.name === name) || packages[0];
+          return {
+            pkg: {
+              id: pkg?._id?.toString() || name,
+              title: pkg?.name || name,
+              image: pkg?.image || "https://images.unsplash.com/photo-1555244162-803834f70033?w=500&auto=format&fit=crop&q=60",
+              categoryId: pkg?.category || "general",
+            },
+            bookingsCount: count,
+            managerName: pkg?.managerName || "CaterPro Partner"
+          };
+        })
+        .sort((a, b) => b.bookingsCount - a.bookingsCount)
+        .slice(0, 5);
+
+      res.send({
+        stats: {
+          customers: customers.length,
+          managers: managers.length,
+          packages: packages.length,
+          totalBookings: bookings.length,
+          completedEvents,
+          revenueReceived,
+        },
+        customers: customers.map(c => ({ id: c._id.toString(), name: c.name || c.email, email: c.email, avatar: c.image || c.avatar, status: 'active', joinedAt: c.createdAt || new Date().toISOString() })),
+        managers: managers.map(m => ({ id: m._id.toString(), businessName: m.businessName || m.name || m.email, status: 'active' })),
+        packages: packages.map(p => ({ id: p._id.toString(), title: p.name, categoryId: p.category, pricePerPerson: p.pricePerPerson, image: p.image || "https://images.unsplash.com/photo-1555244162-803834f70033?w=500&auto=format&fit=crop&q=60", status: 'published' })),
+        bookings: bookings.map(b => ({
+          id: b._id.toString(),
+          reference: b.reference || `BK-${b._id.toString().slice(-6).toUpperCase()}`,
+          customerId: b.customerEmail || b.customerId || 'customer@caterpro.com',
+          packageId: b.packageId?.toString() || '',
+          eventType: b.eventType || 'Catering Event',
+          eventDate: b.eventDate || new Date().toISOString().slice(0, 10),
+          totalAmount: b.totalAmount || 0,
+          status: (b.status || 'pending').toLowerCase(),
+          paymentStatus: (b.paymentStatus || 'unpaid').toLowerCase(),
+          createdAt: b.createdAt ? new Date(b.createdAt).toISOString() : new Date().toISOString()
+        })),
+        popularPackages,
+        statusCounts,
+      });
+    });
+
     app.get('/api/admin/stats', verifyToken, verifyRole(['admin']), async (req, res) => {
       const stats = await bookingsCollection.aggregate([
         {
@@ -166,6 +237,175 @@ async function run() {
       ]).toArray();
 
       res.send(stats[0]);
+    });
+
+    // ---------------------------------------------------------
+    // Customer Overview API
+    // ---------------------------------------------------------
+    app.get('/api/customer/overview', verifyToken, async (req, res) => {
+      const email = req.user.email;
+      const user = await usersCollection.findOne({ email });
+      const bookings = await bookingsCollection.find({ customerEmail: email }).sort({ createdAt: -1 }).toArray();
+      const packages = await packagesCollection.find({}).toArray();
+      const users = await usersCollection.find({}).toArray();
+      const managers = users.filter(u => u.role === 'manager');
+
+      const total = bookings.length;
+      const pending = bookings.filter(b => (b.status || '').toLowerCase() === 'pending').length;
+      const confirmed = bookings.filter(b => (b.status || '').toLowerCase() === 'confirmed' || (b.status || '').toLowerCase() === 'active').length;
+      const completed = bookings.filter(b => (b.status || '').toLowerCase() === 'completed').length;
+
+      const paidBookings = bookings.filter(b => (b.paymentStatus || '').toLowerCase() === 'paid' || (b.paymentStatus || '').toLowerCase() === 'successful');
+      const totalPaid = paidBookings.reduce((sum, b) => sum + (b.totalAmount || 0), 0);
+
+      const awaitingPayment = bookings.filter(b => (b.status || '').toLowerCase() === 'completed' && (b.paymentStatus || '').toLowerCase() !== 'paid');
+
+      // Find upcoming event (earliest future confirmed/active booking)
+      const now = new Date();
+      const upcomingBookings = bookings
+        .filter(b => ['confirmed', 'active', 'pending'].includes((b.status || '').toLowerCase()) && new Date(b.eventDate || '') >= now)
+        .sort((a, b) => new Date(a.eventDate) - new Date(b.eventDate));
+      const upcoming = upcomingBookings.length > 0 ? upcomingBookings[0] : null;
+
+      const statusCounts = {};
+      bookings.forEach(b => {
+        const st = (b.status || 'pending').toLowerCase();
+        statusCounts[st] = (statusCounts[st] || 0) + 1;
+      });
+
+      const statusBreakdown = [
+        { key: 'pending', label: 'Pending', value: statusCounts['pending'] || 0 },
+        { key: 'active', label: 'Active / Confirmed', value: (statusCounts['confirmed'] || 0) + (statusCounts['active'] || 0) },
+        { key: 'completed', label: 'Completed', value: statusCounts['completed'] || 0 },
+        { key: 'closed', label: 'Closed / Cancelled', value: (statusCounts['cancelled'] || 0) + (statusCounts['closed'] || 0) },
+      ];
+
+      res.send({
+        currentUser: {
+          id: user?._id?.toString() || '',
+          name: user?.name || email,
+          email: email,
+          role: user?.role || 'customer'
+        },
+        stats: {
+          total,
+          pending,
+          confirmed,
+          completed,
+          totalPaid
+        },
+        bookings: bookings.map(b => ({
+          id: b._id.toString(),
+          reference: b.reference || `BK-${b._id.toString().slice(-6).toUpperCase()}`,
+          customerId: email,
+          packageId: b.packageId?.toString() || '',
+          managerId: b.managerId?.toString() || '',
+          eventType: b.eventType || 'Catering Event',
+          eventDate: b.eventDate || new Date().toISOString().slice(0, 10),
+          totalAmount: b.totalAmount || 0,
+          guestCount: b.guestCount || 0,
+          location: b.location || 'Main Venue',
+          status: (b.status || 'pending').toLowerCase(),
+          paymentStatus: (b.paymentStatus || 'unpaid').toLowerCase(),
+          createdAt: b.createdAt ? new Date(b.createdAt).toISOString() : new Date().toISOString()
+        })),
+        awaitingPayment: awaitingPayment.map(b => ({
+          id: b._id.toString(),
+          reference: b.reference || `BK-${b._id.toString().slice(-6).toUpperCase()}`,
+          customerId: email,
+          packageId: b.packageId?.toString() || '',
+          managerId: b.managerId?.toString() || '',
+          eventType: b.eventType || 'Catering Event',
+          eventDate: b.eventDate || new Date().toISOString().slice(0, 10),
+          totalAmount: b.totalAmount || 0,
+          guestCount: b.guestCount || 0,
+          location: b.location || 'Main Venue',
+          status: (b.status || 'pending').toLowerCase(),
+          paymentStatus: (b.paymentStatus || 'unpaid').toLowerCase(),
+          createdAt: b.createdAt ? new Date(b.createdAt).toISOString() : new Date().toISOString()
+        })),
+        upcoming: upcoming ? {
+          id: upcoming._id.toString(),
+          reference: upcoming.reference || `BK-${upcoming._id.toString().slice(-6).toUpperCase()}`,
+          customerId: email,
+          packageId: upcoming.packageId?.toString() || '',
+          managerId: upcoming.managerId?.toString() || '',
+          eventType: upcoming.eventType || 'Catering Event',
+          eventDate: upcoming.eventDate || new Date().toISOString().slice(0, 10),
+          totalAmount: upcoming.totalAmount || 0,
+          guestCount: upcoming.guestCount || 0,
+          location: upcoming.location || 'Main Venue',
+          status: (upcoming.status || 'pending').toLowerCase(),
+          paymentStatus: (upcoming.paymentStatus || 'unpaid').toLowerCase(),
+          createdAt: upcoming.createdAt ? new Date(upcoming.createdAt).toISOString() : new Date().toISOString()
+        } : null,
+        statusBreakdown,
+        packages: packages.map(p => ({
+          id: p._id.toString(),
+          title: p.name,
+          categoryId: p.category,
+          pricePerPerson: p.pricePerPerson,
+          image: p.image || "https://images.unsplash.com/photo-1555244162-803834f70033?w=500&auto=format&fit=crop&q=60",
+          status: 'published'
+        })),
+        managers: managers.map(m => ({
+          id: m._id.toString(),
+          businessName: m.businessName || m.name || m.email,
+          status: 'active'
+        }))
+      });
+    });
+
+    // ---------------------------------------------------------
+    // Manager Overview API
+    // ---------------------------------------------------------
+    app.get('/api/manager/overview', verifyToken, verifyRole(['manager']), async (req, res) => {
+      const email = req.user.email;
+      const user = await usersCollection.findOne({ email });
+      const managerId = user._id.toString();
+      const bookings = await bookingsCollection.find({ managerId: managerId }).sort({ createdAt: -1 }).toArray();
+      const packages = await packagesCollection.find({}).toArray();
+
+      // Compute analytics, similar to admin/customer overview
+      const stats = {
+          packages: packages.length,
+          totalRequests: bookings.length,
+          pendingRequests: bookings.filter(b => b.status === 'Pending').length,
+          confirmedBookings: bookings.filter(b => b.status === 'Confirmed').length,
+          completedEvents: bookings.filter(b => b.status === 'Completed').length,
+          totalRevenue: bookings.reduce((sum, b) => sum + (b.totalAmount || 0), 0),
+          awaitingCount: bookings.filter(b => b.status === 'Completed' && b.paymentStatus !== 'Paid').length,
+          awaitingAmount: bookings.filter(b => b.status === 'Completed' && b.paymentStatus !== 'Paid').reduce((sum, b) => sum + (b.totalAmount || 0), 0),
+          successfulTransactions: bookings.filter(b => b.paymentStatus === 'Paid').length
+      };
+
+      res.send({
+        stats,
+        recentRequests: bookings.filter(b => b.status === 'Pending').slice(0, 5),
+        upcomingEvents: bookings.filter(b => b.status === 'Confirmed').slice(0, 5),
+        awaitingPayment: bookings.filter(b => b.status === 'Completed' && b.paymentStatus !== 'Paid'),
+        revenueSeries: [], // Need aggregation
+        currentMonthRevenue: 0,
+        revenueGrowth: 0,
+        pipeline: [],
+        packages: packages.map(p => ({
+            id: p._id.toString(),
+            title: p.name,
+            status: 'published'
+        }))
+      });
+    });
+
+    // ---------------------------------------------------------
+    // Manager Decision API
+    // ---------------------------------------------------------
+    app.post('/api/manager/bookings/:id/decision', verifyToken, verifyRole(['manager']), async (req, res) => {
+        const { id } = req.params;
+        const { decision } = req.body;
+        const status = decision === 'confirmed' ? 'Confirmed' : 'Rejected';
+
+        const result = await bookingsCollection.updateOne({ _id: new ObjectId(id) }, { $set: { status: status } });
+        res.send(result);
     });
 
     // হোম রুট
