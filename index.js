@@ -60,6 +60,15 @@ async function run() {
       };
     };
 
+    const toObjectId = (id) => {
+      try {
+        if (!id || !ObjectId.isValid(id)) return null;
+        return new ObjectId(id);
+      } catch (e) {
+        return null;
+      }
+    };
+
     // ---------------------------------------------------------
     // Task 1: Advanced Search, Filter, Sort & Pagination
     // ---------------------------------------------------------
@@ -113,30 +122,86 @@ async function run() {
     // Task 5: Booking & Price Calculation (Security)
     // ---------------------------------------------------------
     app.post('/api/bookings', verifyToken, async (req, res) => {
-      const { packageId, guestCount } = req.body;
+      const { packageId, guestCount, eventDate, location, eventType, specialRequirements } = req.body;
+      const pkgId = toObjectId(packageId);
+      if (!pkgId) {
+        return res.status(400).send({ message: 'Invalid or missing packageId' });
+      }
+      const guests = parseInt(guestCount);
+      if (isNaN(guests) || guests <= 0) {
+        return res.status(400).send({ message: 'Invalid guestCount' });
+      }
 
       // ডাটাবেস থেকে প্যাকেজটি খুঁজে আনা (নিরাপত্তার জন্য)
-      const cateringPackage = await packagesCollection.findOne({ _id: new ObjectId(packageId) });
+      const cateringPackage = await packagesCollection.findOne({ _id: pkgId });
       if (!cateringPackage) {
         return res.status(404).send({ message: 'Package not found' });
       }
 
+      if (cateringPackage.minGuests && guests < cateringPackage.minGuests) {
+        return res.status(400).send({ message: `Minimum guests required is ${cateringPackage.minGuests}` });
+      }
+      if (cateringPackage.maxGuests && guests > cateringPackage.maxGuests) {
+        return res.status(400).send({ message: `Maximum guests allowed is ${cateringPackage.maxGuests}` });
+      }
+
       // সার্ভার সাইডে টোটাল প্রাইস হিসাব করা (যাতে কেউ ফ্রন্টএন্ডে প্রাইস পাল্টাতে না পারে)
-      const totalAmount = cateringPackage.pricePerPerson * parseInt(guestCount);
+      const totalAmount = cateringPackage.pricePerPerson * guests;
+
+      // Assign a manager if the package has one, otherwise the first manager available
+      let assignedManagerId = cateringPackage.managerId || null;
+      if (!assignedManagerId) {
+        const anyMgr = await usersCollection.findOne({ role: 'manager' });
+        if (anyMgr) assignedManagerId = anyMgr._id.toString();
+      }
 
       const newBooking = {
         packageId,
         packageName: cateringPackage.name,
         customerEmail: req.user.email,
-        guestCount: parseInt(guestCount),
+        guestCount: guests,
         totalAmount,
+        eventDate: eventDate || new Date().toISOString().slice(0, 10),
+        location: location || 'Main Venue',
+        eventType: eventType || 'Catering Event',
+        specialRequirements: specialRequirements || '',
+        managerId: assignedManagerId,
         status: 'Pending',
         paymentStatus: 'Unpaid',
         createdAt: new Date()
       };
 
       const result = await bookingsCollection.insertOne(newBooking);
-      res.send(result);
+      res.status(201).send({ ...newBooking, _id: result.insertedId.toString() });
+    });
+
+    // Get Single Booking Endpoint
+    app.get('/api/bookings/:id', verifyToken, async (req, res) => {
+      const bookingId = toObjectId(req.params.id);
+      if (!bookingId) {
+        return res.status(400).send({ message: 'Invalid booking id' });
+      }
+      const booking = await bookingsCollection.findOne({ _id: bookingId });
+      if (!booking) {
+        return res.status(404).send({ message: 'Booking not found' });
+      }
+
+      const user = await usersCollection.findOne({ email: req.user.email });
+      const userRole = user?.role || 'customer';
+
+      if (userRole === 'customer' && booking.customerEmail !== req.user.email) {
+        return res.status(403).send({ message: 'Forbidden access to this booking' });
+      }
+      if (userRole === 'manager' && booking.managerId !== user._id.toString()) {
+        return res.status(403).send({ message: 'Forbidden access to this booking' });
+      }
+
+      res.send({
+        id: booking._id.toString(),
+        reference: booking.reference || `BK-${booking._id.toString().slice(-6).toUpperCase()}`,
+        ...booking,
+        _id: undefined
+      });
     });
 
     // ---------------------------------------------------------
@@ -400,12 +465,33 @@ async function run() {
     // Manager Decision API
     // ---------------------------------------------------------
     app.post('/api/manager/bookings/:id/decision', verifyToken, verifyRole(['manager']), async (req, res) => {
-        const { id } = req.params;
+        const bookingId = toObjectId(req.params.id);
+        if (!bookingId) {
+          return res.status(400).send({ message: 'Invalid booking id' });
+        }
         const { decision } = req.body;
-        const status = decision === 'confirmed' ? 'Confirmed' : 'Rejected';
+        const normalized = typeof decision === 'string' ? decision.toLowerCase() : '';
+        if (!['confirmed', 'rejected'].includes(normalized)) {
+          return res.status(400).send({ message: 'Invalid decision. Must be confirmed or rejected' });
+        }
 
-        const result = await bookingsCollection.updateOne({ _id: new ObjectId(id) }, { $set: { status: status } });
-        res.send(result);
+        const booking = await bookingsCollection.findOne({ _id: bookingId });
+        if (!booking) {
+          return res.status(404).send({ message: 'Booking not found' });
+        }
+
+        const user = await usersCollection.findOne({ email: req.user.email });
+        if (booking.managerId && booking.managerId !== user._id.toString()) {
+          return res.status(403).send({ message: 'Forbidden: You do not manage this booking' });
+        }
+
+        if (booking.status && booking.status.toLowerCase() !== 'pending') {
+          return res.status(400).send({ message: `Cannot change decision for booking already in status: ${booking.status}` });
+        }
+
+        const status = normalized === 'confirmed' ? 'Confirmed' : 'Rejected';
+        const result = await bookingsCollection.updateOne({ _id: bookingId }, { $set: { status: status, updatedAt: new Date() } });
+        res.send({ message: `Booking successfully ${normalized}`, modifiedCount: result.modifiedCount });
     });
 
     // হোম রুট
