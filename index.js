@@ -1,5 +1,8 @@
 import dns from 'node:dns';
-dns.setServers(['8.8.8.8', '8.8.4.4']); // DNS ইস্যু হ্যান্ডেল করার জন্য
+import dnsPromises from 'node:dns/promises';
+const DNS_SERVERS = ['8.8.8.8', '8.8.4.4'];
+dns.setServers(DNS_SERVERS);
+dnsPromises.setServers(DNS_SERVERS); // MongoDB SRV lookups use dns/promises // DNS ইস্যু হ্যান্ডেল করার জন্য
 
 import { MongoClient, ObjectId } from 'mongodb';
 import express from 'express';
@@ -10,7 +13,26 @@ import jwt from 'jsonwebtoken';
 dotenv.config();
 
 const app = express();
-app.use(cors());
+
+// The Next.js app runs on a different origin/port, so allow it to send
+// credentialed requests (cookies/Authorization headers) to this API.
+const allowedOrigins = (
+  process.env.CORS_ORIGINS ||
+  process.env.FRONTEND_URL ||
+  'http://localhost:3000,http://127.0.0.1:3000'
+)
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+app.use(cors({
+  origin(origin, callback) {
+    // Requests without an Origin header (curl, server-to-server) are allowed.
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    return callback(new Error(`Origin ${origin} is not allowed by CORS`));
+  },
+  credentials: true,
+}));
 app.use(express.json()); // JSON বডি পড়ার জন্য
 
 const port = process.env.PORT || 5000;
@@ -27,33 +49,502 @@ async function run() {
     const packagesCollection = db.collection("packages");
     const bookingsCollection = db.collection("bookings");
     const usersCollection = db.collection("users");
+    // Better Auth collections (same MongoDB database as the Next.js app).
+    const authSessionsCollection = db.collection("session");
+    const authUsersCollection = db.collection("user");
+    const categoriesCollection = db.collection("categories");
+    const transactionsCollection = db.collection("transactions");
 
     console.log("Database connected successfully!");
 
     // ---------------------------------------------------------
+    // Shared helpers (role resolution, lookup & serializers)
+    // These keep every endpoint consistent with the frontend types.
+    // ---------------------------------------------------------
+    const ROLE_VALUES = ['customer', 'manager', 'admin'];
+    const PACKAGE_STATUS_VALUES = ['published', 'draft', 'archived'];
+    const PAYMENT_METHODS = ['Card', 'bKash', 'Nagad', 'Bank Transfer'];
+    const CATEGORY_ICONS = ['heart', 'briefcase', 'cake', 'sun', 'home'];
+    const BOOKING_STATUSES = ['pending', 'confirmed', 'preparation', 'in_progress', 'completed', 'rejected', 'cancelled'];
+
+    const normalizeAccountRole = (value) => (ROLE_VALUES.includes(value) ? value : 'customer');
+    const normalizeAccountStatus = (value) => (['pending', 'inactive'].includes(value) ? value : 'active');
+    const roleDisplayName = (role) => ({ customer: 'Customer', manager: 'Catering Manager', admin: 'Admin' }[role] || role);
+    const normalizePackageStatus = (value) => (PACKAGE_STATUS_VALUES.includes(value) ? value : 'published');
+    const normalizeBookingStatus = (value) => {
+      const raw = String(value || 'pending').trim().toLowerCase().replace(/\s+/g, '_');
+      if (raw === 'active') return 'confirmed';
+      return BOOKING_STATUSES.includes(raw) ? raw : 'pending';
+    };
+    const normalizePaymentStatus = (value) => {
+      const raw = String(value || 'unpaid').trim().toLowerCase();
+      if (raw === 'successful') return 'paid';
+      return ['unpaid', 'pending', 'paid', 'refunded', 'failed'].includes(raw) ? raw : 'unpaid';
+    };
+    const normalizeTransactionStatus = (value) => {
+      const raw = String(value || 'successful').trim().toLowerCase();
+      return ['successful', 'pending', 'failed', 'refunded'].includes(raw) ? raw : 'successful';
+    };
+    const toIsoDate = (value) => {
+      if (!value) return null;
+      const date = new Date(value);
+      return Number.isNaN(date.getTime()) ? null : date.toISOString();
+    };
+    const toIsoDateOrNow = (value) => toIsoDate(value) || new Date().toISOString();
+    const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const slugify = (value) => String(value || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+
+    const findAppUserByEmail = (email) => {
+      if (!email) return Promise.resolve(null);
+      return usersCollection.findOne({ email: { $regex: `^${escapeRegex(email)}$`, $options: 'i' } });
+    };
+    const findAuthUserByEmail = (email) => {
+      if (!email) return Promise.resolve(null);
+      return authUsersCollection.findOne({ email: { $regex: `^${escapeRegex(email)}$`, $options: 'i' } });
+    };
+
+    // Prefer the Better Auth role and fall back to the app profile role.
+    // Log mismatches so broken records are easy to spot in the server logs.
+    const resolveRoleForAccount = (authUser, appUser) => {
+      const authRole = ROLE_VALUES.includes(authUser?.role) ? authUser.role : null;
+      const appRole = ROLE_VALUES.includes(appUser?.role) ? appUser.role : null;
+      if (authRole && appRole && authRole !== appRole) {
+        console.warn(`[auth] Role mismatch for ${authUser?.email || appUser?.email}: user.role=${authRole}, users.role=${appRole}`);
+      }
+      return authRole || appRole || 'customer';
+    };
+    const resolveStatusForAccount = (authUser, appUser) => {
+      const authStatus = authUser?.status;
+      const appStatus = appUser?.status;
+      if (['pending', 'inactive'].includes(authStatus)) return authStatus;
+      if (['pending', 'inactive'].includes(appStatus)) return appStatus;
+      return 'active';
+    };
+
+    const categoryKeyForPackage = (pkg) => String(pkg.categoryId || pkg.category || '');
+    const serializeCategory = (doc) => ({
+      id: doc._id.toString(),
+      name: doc.name || 'Category',
+      slug: doc.slug || slugify(doc.name || ''),
+      description: doc.description || '',
+      image: doc.image || '',
+      icon: CATEGORY_ICONS.includes(doc.icon) ? doc.icon : 'home',
+    });
+
+    const serializePackage = (doc, categoryDocs = []) => {
+      const rawCategory = categoryKeyForPackage(doc);
+      const rawCategoryLower = rawCategory.toLowerCase();
+      const matchedCategory = categoryDocs.find((cat) => {
+        const catId = cat._id.toString();
+        const catName = String(cat.name || '').toLowerCase();
+        const catSlug = String(cat.slug || slugify(catName)).toLowerCase();
+        return catId === rawCategory || (rawCategory && (catName === rawCategoryLower || catSlug === rawCategoryLower));
+      });
+      const image = doc.image || '';
+      const gallery = Array.isArray(doc.gallery) && doc.gallery.length > 0 ? doc.gallery : (image ? [image] : []);
+      const minGuests = Number(doc.minGuests) || 1;
+      return {
+        id: doc._id.toString(),
+        title: doc.title || doc.name || 'Catering package',
+        description: doc.description || '',
+        categoryId: matchedCategory ? matchedCategory._id.toString() : (doc.categoryId ? String(doc.categoryId) : rawCategory),
+        managerId: doc.managerId ? String(doc.managerId) : '',
+        managerName: doc.managerName || '',
+        image,
+        gallery,
+        pricePerPerson: Number(doc.pricePerPerson) || 0,
+        minGuests,
+        maxGuests: Number(doc.maxGuests) || Math.max(10000, minGuests),
+        status: normalizePackageStatus(doc.status),
+        featured: Boolean(doc.featured),
+        additionalInfo: Array.isArray(doc.additionalInfo) ? doc.additionalInfo.filter(Boolean) : [],
+        menu: Array.isArray(doc.menu)
+          ? doc.menu.map((item, index) => ({
+              id: item.id || `menu-${index + 1}`,
+              name: item.name || '',
+              category: item.category || 'Main Course',
+              description: item.description || '',
+              ...(item.image ? { image: item.image } : {}),
+            }))
+          : [],
+        rating: Number(doc.rating) || 0,
+        reviewCount: Number(doc.reviewCount) || 0,
+        location: doc.location || '',
+        tags: Array.isArray(doc.tags) ? doc.tags.filter(Boolean) : [],
+        createdAt: toIsoDateOrNow(doc.createdAt),
+      };
+    };
+
+    // A manager's record id is their app `users` document id (so bookings and
+    // packages can point at it), with the Better Auth id as a safe fallback.
+    const managerRecordId = (appUser, authUser) => appUser?._id?.toString() || authUser?._id?.toString() || '';
+
+    const serializeManager = (appUser, authUser) => {
+      const person = appUser || authUser || {};
+      const createdValue = appUser?.createdAt || authUser?.createdAt;
+      const status = resolveStatusForAccount(authUser, appUser);
+      return {
+        id: managerRecordId(appUser, authUser),
+        userId: authUser?._id?.toString() || appUser?._id?.toString() || '',
+        name: appUser?.name || authUser?.name || person.email || '',
+        email: appUser?.email || authUser?.email || '',
+        phone: appUser?.phone || authUser?.phone || '',
+        businessName: appUser?.businessName || authUser?.businessName || appUser?.name || authUser?.name || '',
+        businessDescription: appUser?.businessDescription || authUser?.businessDescription || '',
+        businessAddress: appUser?.businessAddress || appUser?.address || '',
+        contactNumber: appUser?.contactNumber || appUser?.phone || authUser?.phone || '',
+        avatar: appUser?.avatar || appUser?.image || authUser?.image || '',
+        businessImage: appUser?.businessImage || '',
+        status: status === 'active' ? 'active' : 'inactive',
+        accountStatus: status,
+        joinedAt: toIsoDateOrNow(createdValue),
+        rating: typeof appUser?.rating === 'number' ? appUser.rating : 0,
+        reviewCount: typeof appUser?.reviewCount === 'number' ? appUser.reviewCount : 0,
+        responseTime: appUser?.responseTime || '',
+        since: appUser?.since || (createdValue ? String(new Date(createdValue).getFullYear()) : ''),
+      };
+    };
+
+    const serializeWorkspaceUser = ({ authUser, appUser, managerId }) => {
+      const email = authUser?.email || appUser?.email || '';
+      const role = resolveRoleForAccount(authUser, appUser);
+      const status = resolveStatusForAccount(authUser, appUser);
+      return {
+        id: authUser?._id?.toString() || appUser?._id?.toString() || email,
+        name: authUser?.name || appUser?.name || email,
+        email,
+        phone: authUser?.phone || appUser?.phone || '',
+        address: appUser?.address || '',
+        avatar: authUser?.image || appUser?.avatar || appUser?.image || '',
+        role,
+        status: status === 'active' ? 'active' : 'inactive',
+        joinedAt: toIsoDateOrNow(authUser?.createdAt || appUser?.createdAt),
+        ...(managerId ? { managerId } : {}),
+      };
+    };
+
+    const serializeBooking = (doc, authIdByEmail = new Map()) => {
+      const id = doc._id.toString();
+      const customerEmail = String(doc.customerEmail || '').trim();
+      const lookupId = authIdByEmail.get(customerEmail.toLowerCase());
+      const guestCount = Number(doc.guestCount) || 0;
+      const totalAmount = Number(doc.totalAmount) || 0;
+      const pricePerPerson = Number(doc.pricePerPerson) || (guestCount > 0 ? Math.round(totalAmount / guestCount) : 0);
+      return {
+        id,
+        reference: doc.reference || `BK-${id.slice(-6).toUpperCase()}`,
+        customerId: lookupId || (doc.customerId && !String(doc.customerId).includes('@') ? String(doc.customerId) : customerEmail),
+        customerEmail,
+        packageId: doc.packageId ? String(doc.packageId) : '',
+        packageName: doc.packageName || '',
+        managerId: doc.managerId ? String(doc.managerId) : '',
+        eventType: doc.eventType || 'Catering Event',
+        eventDate: doc.eventDate || toIsoDateOrNow(doc.createdAt).slice(0, 10),
+        location: doc.location || '',
+        guestCount,
+        specialRequirements: doc.specialRequirements || '',
+        pricePerPerson,
+        totalAmount,
+        status: normalizeBookingStatus(doc.status),
+        paymentStatus: normalizePaymentStatus(doc.paymentStatus),
+        createdAt: toIsoDateOrNow(doc.createdAt),
+        updatedAt: toIsoDateOrNow(doc.updatedAt || doc.createdAt),
+        ...(doc.transactionId ? { transactionId: String(doc.transactionId) } : {}),
+      };
+    };
+
+    const serializeTransaction = (doc, authIdByEmail = new Map()) => {
+      const id = doc.transactionId || doc.id || doc._id.toString();
+      const customerEmail = String(doc.customerEmail || '').trim();
+      const method = PAYMENT_METHODS.includes(doc.method) ? doc.method : 'Card';
+      return {
+        id,
+        bookingId: doc.bookingId ? String(doc.bookingId) : '',
+        customerId: authIdByEmail.get(customerEmail.toLowerCase()) || String(doc.customerId || customerEmail),
+        managerId: doc.managerId ? String(doc.managerId) : '',
+        packageName: doc.packageName || 'Catering package',
+        amount: Number(doc.amount) || 0,
+        method,
+        date: toIsoDateOrNow(doc.date || doc.createdAt),
+        status: normalizeTransactionStatus(doc.status),
+        ...(doc.cardLast4 ? { cardLast4: String(doc.cardLast4) } : {}),
+        ...(doc.note ? { note: String(doc.note) } : {}),
+      };
+    };
+
+    // Builds the role-aware workspace snapshot used by the frontend store.
+    const buildWorkspaceState = async (viewer) => {
+      const [categoryDocs, packageDocs, appUsers, authUsers, bookingDocs, transactionDocs] = await Promise.all([
+        categoriesCollection.find({}).toArray(),
+        packagesCollection.find({}).toArray(),
+        usersCollection.find({}).toArray(),
+        authUsersCollection
+          .find({}, { projection: { name: 1, email: 1, role: 1, status: 1, phone: 1, businessName: 1, image: 1, createdAt: 1 } })
+          .toArray(),
+        bookingsCollection.find({}).sort({ createdAt: -1 }).toArray(),
+        transactionsCollection.find({}).sort({ date: -1, createdAt: -1 }).toArray(),
+      ]);
+
+      const authByEmail = new Map(
+        authUsers.filter((u) => u.email).map((u) => [String(u.email).toLowerCase(), u])
+      );
+      const appByEmail = new Map(
+        appUsers.filter((u) => u.email).map((u) => [String(u.email).toLowerCase(), u])
+      );
+      const authIdByEmail = new Map(
+        authUsers.filter((u) => u.email).map((u) => [String(u.email).toLowerCase(), u._id.toString()])
+      );
+
+      const allManagers = [];
+      const seenManagerEmails = new Set();
+      for (const appUser of appUsers) {
+        const emailKey = String(appUser.email || '').toLowerCase();
+        const authUser = authByEmail.get(emailKey) || null;
+        if (resolveRoleForAccount(authUser, appUser) !== 'manager') continue;
+        if (emailKey) seenManagerEmails.add(emailKey);
+        allManagers.push(serializeManager(appUser, authUser));
+      }
+      for (const authUser of authUsers) {
+        const emailKey = String(authUser.email || '').toLowerCase();
+        if (seenManagerEmails.has(emailKey)) continue;
+        if (resolveRoleForAccount(authUser, null) !== 'manager') continue;
+        seenManagerEmails.add(emailKey);
+        allManagers.push(serializeManager(null, authUser));
+      }
+      allManagers.sort((a, b) => String(b.joinedAt).localeCompare(String(a.joinedAt)) || a.name.localeCompare(b.name));
+
+      const viewerRole = viewer ? viewer.role : null;
+      const viewerEmail = String(viewer?.email || '').toLowerCase();
+      const viewerAuthUser = viewer
+        ? authByEmail.get(viewerEmail) || (toObjectId(viewer.id) ? authUsers.find((u) => u._id.toString() === viewer.id) : null) || null
+        : null;
+      const viewerAppUser = viewer ? appByEmail.get(viewerEmail) || null : null;
+      const viewerManagerId = viewerRole === 'manager' ? managerRecordId(viewerAppUser, viewerAuthUser) : '';
+      const currentUserId = viewer
+        ? (viewerAuthUser?._id?.toString() || viewerAppUser?._id?.toString() || viewer.id || viewerEmail)
+        : null;
+
+      const categoryList = categoryDocs.map(serializeCategory).sort((a, b) => a.name.localeCompare(b.name));
+
+      // Public/customer views only expose published packages; managers also see their own drafts/archives.
+      let visiblePackageDocs = packageDocs;
+      if (!viewer || viewerRole === 'customer') {
+        visiblePackageDocs = packageDocs.filter((pkg) => normalizePackageStatus(pkg.status) === 'published');
+      } else if (viewerRole === 'manager') {
+        visiblePackageDocs = packageDocs.filter(
+          (pkg) => normalizePackageStatus(pkg.status) === 'published' || (viewerManagerId && String(pkg.managerId || '') === viewerManagerId)
+        );
+      }
+      const packages = visiblePackageDocs.map((pkg) => serializePackage(pkg, categoryDocs));
+
+      // Scope bookings by the signed-in role. Anonymous visitors see none.
+      let scopedBookingDocs = [];
+      if (viewerRole === 'admin') {
+        scopedBookingDocs = bookingDocs;
+      } else if (viewerRole === 'manager') {
+        scopedBookingDocs = bookingDocs.filter((booking) => String(booking.managerId || '') === viewerManagerId);
+      } else if (viewer) {
+        scopedBookingDocs = bookingDocs.filter((booking) => String(booking.customerEmail || '').toLowerCase() === viewerEmail);
+      }
+      const bookings = scopedBookingDocs.map((booking) => serializeBooking(booking, authIdByEmail));
+
+      // Scope transactions the same way.
+      let scopedTransactionDocs = [];
+      if (viewerRole === 'admin') {
+        scopedTransactionDocs = transactionDocs;
+      } else if (viewerRole === 'manager') {
+        scopedTransactionDocs = transactionDocs.filter((txn) => String(txn.managerId || '') === viewerManagerId);
+      } else if (viewer) {
+        scopedTransactionDocs = transactionDocs.filter(
+          (txn) => String(txn.customerEmail || '').toLowerCase() === viewerEmail || (currentUserId && String(txn.customerId || '') === currentUserId)
+        );
+      }
+      const transactions = scopedTransactionDocs.map((txn) => serializeTransaction(txn, authIdByEmail));
+
+      // Users: admins see everyone; managers see themselves + customers they have bookings with; customers see themselves.
+      const workspaceUsers = [];
+      const addedEmails = new Set();
+      const addWorkspaceUser = (email) => {
+        const emailKey = String(email || '').toLowerCase();
+        if (!emailKey || addedEmails.has(emailKey)) return;
+        const authUser = authByEmail.get(emailKey) || null;
+        const appUser = appByEmail.get(emailKey) || null;
+        if (!authUser && !appUser) return;
+        addedEmails.add(emailKey);
+        const role = resolveRoleForAccount(authUser, appUser);
+        const managerId = role === 'manager' ? managerRecordId(appUser, authUser) : undefined;
+        workspaceUsers.push(serializeWorkspaceUser({ authUser, appUser, managerId }));
+      };
+
+      if (viewerRole === 'admin') {
+        for (const authUser of authUsers) addWorkspaceUser(authUser.email);
+        for (const appUser of appUsers) addWorkspaceUser(appUser.email);
+      } else if (viewer) {
+        addWorkspaceUser(viewer.email);
+        if (viewerRole === 'manager') {
+          for (const booking of scopedBookingDocs) addWorkspaceUser(booking.customerEmail);
+        }
+      }
+
+      const visibleManagers = viewerRole === 'admin'
+        ? allManagers
+        : allManagers.filter((m) => m.accountStatus === 'active' || (viewerRole === 'manager' && m.id === viewerManagerId));
+
+      return {
+        version: 4,
+        users: workspaceUsers,
+        managers: visibleManagers,
+        categories: categoryList,
+        packages,
+        bookings,
+        transactions,
+        currentUserId,
+      };
+    };
+
+    // ---------------------------------------------------------
     // Task 2: JWT Verification & RBAC (Security)
     // ---------------------------------------------------------
-    const verifyToken = (req, res, next) => {
+    // Reads the Bearer token or Better Auth cookie and resolves the real user.
+    // Returns `{ error }` when the request has no valid active session.
+    const resolveAuth = async (req) => {
       const authHeader = req.headers.authorization;
-      if (!authHeader) {
+      let token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+
+      // Fall back to the Better Auth session cookie when no bearer token is sent.
+      if (!token && req.headers.cookie) {
+        const cookies = Object.fromEntries(
+          req.headers.cookie.split(';').map((part) => {
+            const index = part.indexOf('=');
+            if (index === -1) return [part.trim(), ''];
+            return [part.slice(0, index).trim(), decodeURIComponent(part.slice(index + 1).trim())];
+          })
+        );
+        token = cookies['better-auth.session_token'] || cookies['__Secure-better-auth.session_token'] || null;
+      }
+
+      if (!token) {
+        return { error: { status: 401, message: 'Unauthorized access' } };
+      }
+
+      // 1) Verify a real Better Auth session stored in MongoDB.
+      // Bearer tokens are the raw session token; signed cookies contain `token.signature`.
+      const candidates = [token];
+      if (token.includes('.')) candidates.push(token.split('.')[0]);
+      let session = null;
+      for (const candidate of candidates) {
+        session = await authSessionsCollection.findOne({ token: candidate });
+        if (session) break;
+      }
+
+      if (session) {
+        if (new Date(session.expiresAt) <= new Date()) {
+          return { error: { status: 401, message: 'Session expired. Please sign in again.' } };
+        }
+        const authUser = await authUsersCollection.findOne({ _id: session.userId });
+        if (!authUser) {
+          return { error: { status: 401, message: 'Unauthorized access' } };
+        }
+        // Match by email case-insensitively so role/status stay in sync with `users`.
+        const appUser = await findAppUserByEmail(authUser.email);
+        const role = resolveRoleForAccount(authUser, appUser);
+        const status = resolveStatusForAccount(authUser, appUser);
+        if (status !== 'active') {
+          return {
+            error: {
+              status: 403,
+              message: status === 'pending'
+                ? 'Your manager account is pending admin approval'
+                : 'Your account has been deactivated. Please contact support.',
+            },
+          };
+        }
+        return {
+          session,
+          user: {
+            id: session.userId,
+            email: authUser.email,
+            name: authUser.name,
+            role,
+            status,
+            authRole: authUser.role || null,
+            appRole: appUser?.role || null,
+            appUserId: appUser?._id?.toString() || null,
+            businessName: authUser.businessName || appUser?.businessName || '',
+            phone: authUser.phone || appUser?.phone || '',
+            image: authUser.image || appUser?.image || '',
+          },
+        };
+      }
+
+      // 2) Legacy JWT compatibility for existing scripts/tools.
+      try {
+        const decoded = jwt.verify(token, process.env.BETTER_AUTH_SECRET);
+        const appUser = await findAppUserByEmail(decoded.email);
+        const authUser = await findAuthUserByEmail(decoded.email);
+        const status = resolveStatusForAccount(authUser, appUser);
+        if (status !== 'active') {
+          return { error: { status: 403, message: 'Account is pending approval or deactivated' } };
+        }
+        return {
+          session: null,
+          user: {
+            id: decoded.id || appUser?._id?.toString() || authUser?._id?.toString() || '',
+            email: decoded.email,
+            name: appUser?.name || authUser?.name || decoded.name || decoded.email,
+            role: ROLE_VALUES.includes(authUser?.role) || ROLE_VALUES.includes(appUser?.role)
+              ? resolveRoleForAccount(authUser, appUser)
+              : normalizeAccountRole(decoded.role),
+            status,
+            authRole: authUser?.role || null,
+            appRole: appUser?.role || null,
+            appUserId: appUser?._id?.toString() || null,
+            businessName: appUser?.businessName || authUser?.businessName || '',
+            phone: appUser?.phone || authUser?.phone || '',
+            image: appUser?.image || authUser?.image || '',
+          },
+        };
+      } catch {
+        // A revoked Better Auth session or malformed token reaches this point
+        // after the database lookup fails, so treat it as an expired session.
+        return { error: { status: 401, message: 'Session expired or invalid. Please sign in again.' } };
+      }
+    };
+
+    const verifyToken = async (req, res, next) => {
+      try {
+        const result = await resolveAuth(req);
+        if (result.error) {
+          return res.status(result.error.status).send({ message: result.error.message });
+        }
+        req.user = result.user;
+        req.authSession = result.session;
+        return next();
+      } catch (error) {
+        console.error('verifyToken error:', error);
         return res.status(401).send({ message: 'Unauthorized access' });
       }
-      const token = authHeader.split(' ')[1];
+    };
 
-      jwt.verify(token, process.env.BETTER_AUTH_SECRET, (err, decoded) => {
-        if (err) {
-          return res.status(403).send({ message: 'Forbidden access' });
+    // Used by public read endpoints: attach the user when a valid session exists,
+    // otherwise continue as an anonymous visitor.
+    const optionalAuth = async (req, res, next) => {
+      try {
+        const result = await resolveAuth(req);
+        if (!result.error) {
+          req.user = result.user;
+          req.authSession = result.session;
         }
-        req.user = decoded;
-        next();
-      });
+      } catch (error) {
+        console.warn('optionalAuth skipped invalid session:', error?.message || error);
+      }
+      return next();
     };
 
     // রোল ভেরিফাই করার জন্য মিডলওয়্যার
     const verifyRole = (roles) => {
-      return async (req, res, next) => {
-        const user = await usersCollection.findOne({ email: req.user.email });
-        if (!user || !roles.includes(user.role)) {
+      return (req, res, next) => {
+        if (!req.user || !roles.includes(req.user.role)) {
           return res.status(403).send({ message: 'Forbidden: You do not have permission' });
         }
         next();
@@ -69,11 +560,115 @@ async function run() {
       }
     };
 
+    // Logs the real authenticated identity for package writes so role/ownership
+    // problems can be diagnosed from the API logs.
+    const logPackageAuth = (action, req, appUser, existingPkg) => {
+      console.log(`[packages][${action}] auth`, {
+        userId: req.user?.id,
+        email: req.user?.email,
+        resolvedRole: req.user?.role,
+        authUserRole: req.user?.authRole ?? null,
+        appUserRole: appUser?.role ?? null,
+        appUserId: appUser?._id?.toString() || null,
+        appUserStatus: appUser?.status ?? null,
+        packageId: existingPkg?._id?.toString() || null,
+        packageManagerId: existingPkg?.managerId ? String(existingPkg.managerId) : null,
+      });
+    };
+
+    const managerIdForRequest = (req, appUser) => appUser?._id?.toString() || req.user?.appUserId || req.user?.id;
+
+    const findManagerAssignment = async (value) => {
+      const objectId = toObjectId(value);
+      if (!objectId) return null;
+      let appManager = await usersCollection.findOne({ _id: objectId });
+      let authManager = null;
+      if (!appManager) {
+        authManager = await authUsersCollection.findOne({ _id: objectId });
+        if (!authManager) return null;
+        appManager = await findAppUserByEmail(authManager.email);
+        if (!appManager) {
+          return {
+            managerId: authManager._id.toString(),
+            managerName: authManager.businessName || authManager.name || authManager.email,
+          };
+        }
+      }
+      authManager = authManager || (await findAuthUserByEmail(appManager.email));
+      if (resolveRoleForAccount(authManager, appManager) !== 'manager') return null;
+      return {
+        managerId: appManager._id.toString(),
+        managerName: appManager.businessName || appManager.name || appManager.email,
+      };
+    };
+
+    // Converts the frontend payload (title/categoryId) into the MongoDB fields
+    // (name/category) while keeping validation on the server.
+    const extractPackageFields = (body = {}) => {
+      const fields = {};
+      const titleValue = body.title !== undefined ? body.title : body.name;
+      if (titleValue !== undefined) {
+        const title = String(titleValue).trim();
+        if (title.length < 4) return { error: 'Package name must be at least 4 characters' };
+        fields.name = title;
+      }
+      if (body.description !== undefined) {
+        const description = String(body.description).trim();
+        if (description.length < 1) return { error: 'Please write a description for the package' };
+        fields.description = description;
+      }
+      const categoryValue = body.categoryId !== undefined ? body.categoryId : body.category;
+      if (categoryValue !== undefined) {
+        const category = String(categoryValue).trim();
+        if (!category) return { error: 'Please select a category' };
+        fields.category = category;
+        fields.categoryId = category;
+      }
+      if (body.pricePerPerson !== undefined) {
+        const price = Number(body.pricePerPerson);
+        if (!Number.isFinite(price) || price < 100) return { error: 'Price per person must be at least 100' };
+        fields.pricePerPerson = price;
+      }
+      if (body.minGuests !== undefined) {
+        const minGuests = Number(body.minGuests);
+        if (!Number.isFinite(minGuests) || minGuests < 1) return { error: 'Minimum guests must be at least 1' };
+        fields.minGuests = minGuests;
+      }
+      if (body.maxGuests !== undefined) {
+        const maxGuests = Number(body.maxGuests);
+        if (!Number.isFinite(maxGuests) || maxGuests < 1) return { error: 'Maximum guests must be at least 1' };
+        fields.maxGuests = maxGuests;
+      }
+      if (body.image !== undefined) fields.image = String(body.image).trim();
+      if (Array.isArray(body.gallery)) fields.gallery = body.gallery.map(String).filter(Boolean);
+      if (Array.isArray(body.additionalInfo)) {
+        fields.additionalInfo = body.additionalInfo.map(String).map((line) => line.trim()).filter(Boolean);
+      }
+      if (Array.isArray(body.menu)) {
+        fields.menu = body.menu
+          .filter((item) => item && String(item.name || '').trim())
+          .map((item, index) => ({
+            id: item.id ? String(item.id) : `menu-${index + 1}`,
+            name: String(item.name).trim(),
+            category: item.category ? String(item.category) : 'Main Course',
+            description: item.description ? String(item.description) : '',
+            ...(item.image ? { image: String(item.image) } : {}),
+          }));
+      }
+      if (body.location !== undefined) fields.location = String(body.location).trim();
+      if (Array.isArray(body.tags)) fields.tags = body.tags.map(String).map((tag) => tag.trim()).filter(Boolean);
+      if (body.status !== undefined) fields.status = normalizePackageStatus(body.status);
+      if (body.featured !== undefined) fields.featured = Boolean(body.featured);
+      return { fields };
+    };
+
     // ---------------------------------------------------------
     // Task 1: Advanced Search, Filter, Sort & Pagination
     // ---------------------------------------------------------
     app.get('/api/packages', async (req, res) => {
-      const { search, category, minPrice, maxPrice, sort, page = 1, limit = 10 } = req.query;
+      const { search, category, minPrice, maxPrice, sort } = req.query;
+      const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+      const limit = Math.max(1, parseInt(req.query.limit, 10) || 10);
 
       let query = {};
 
@@ -100,79 +695,333 @@ async function run() {
       if (sort === 'desc') sortOption.pricePerPerson = -1;
 
       // ৫. প্যাগিনেশন
-      const skip = (parseInt(page) - 1) * parseInt(limit);
+      const skip = (page - 1) * limit;
 
-      const result = await packagesCollection.find(query)
-        .sort(sortOption)
-        .skip(skip)
-        .limit(parseInt(limit))
-        .toArray();
-
-      const total = await packagesCollection.countDocuments(query);
+      const [result, total, categoryDocs] = await Promise.all([
+        packagesCollection.find(query).sort(sortOption).skip(skip).limit(limit).toArray(),
+        packagesCollection.countDocuments(query),
+        categoriesCollection.find({}).toArray(),
+      ]);
 
       res.send({
-        packages: result,
+        packages: result.map((p) => serializePackage(p, categoryDocs)),
         total,
-        page: parseInt(page),
-        totalPages: Math.ceil(total / parseInt(limit))
+        page,
+        totalPages: Math.ceil(total / limit),
       });
+    });
+
+    app.get('/api/packages/:id', async (req, res) => {
+      const id = toObjectId(req.params.id);
+      if (!id) return res.status(400).send({ message: 'Invalid package ID' });
+      const [pkg, categoryDocs] = await Promise.all([
+        packagesCollection.findOne({ _id: id }),
+        categoriesCollection.find({}).toArray(),
+      ]);
+      if (!pkg) return res.status(404).send({ message: 'Package not found' });
+      res.send(serializePackage(pkg, categoryDocs));
+    });
+
+    app.post('/api/packages', verifyToken, verifyRole(['manager', 'admin']), async (req, res) => {
+      try {
+        const appUser = await findAppUserByEmail(req.user.email);
+        logPackageAuth('POST', req, appUser, null);
+
+        const { fields, error } = extractPackageFields(req.body);
+        if (error) return res.status(400).send({ message: error });
+        if (!fields.name || !fields.category || fields.pricePerPerson === undefined || fields.minGuests === undefined) {
+          return res.status(400).send({ message: 'Name, category, price per person and minimum guests are required' });
+        }
+        if (fields.maxGuests !== undefined && fields.maxGuests < fields.minGuests) {
+          return res.status(400).send({ message: 'Maximum guests must be greater than or equal to minimum guests' });
+        }
+
+        // Managers always own the packages they create. Admins may assign one.
+        if (req.user.role === 'manager') {
+          fields.managerId = managerIdForRequest(req, appUser);
+          fields.managerName = appUser?.businessName || req.user.businessName || appUser?.name || req.user.name || req.user.email;
+        } else if (req.body.managerId) {
+          const assignment = await findManagerAssignment(req.body.managerId);
+          if (!assignment) return res.status(400).send({ message: 'Selected manager was not found' });
+          fields.managerId = assignment.managerId;
+          fields.managerName = assignment.managerName;
+        }
+
+        const now = new Date();
+        const newPackage = {
+          ...fields,
+          status: fields.status || 'published',
+          gallery: fields.gallery?.length ? fields.gallery : (fields.image ? [fields.image] : []),
+          menu: fields.menu || [],
+          additionalInfo: fields.additionalInfo || [],
+          tags: fields.tags || [],
+          featured: fields.featured ?? false,
+          rating: 0,
+          reviewCount: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        const result = await packagesCollection.insertOne(newPackage);
+        const [savedDoc, categoryDocs] = await Promise.all([
+          packagesCollection.findOne({ _id: result.insertedId }),
+          categoriesCollection.find({}).toArray(),
+        ]);
+        const serialized = serializePackage(savedDoc, categoryDocs);
+        console.log(`[packages][POST] created package ${serialized.id} for managerId=${serialized.managerId || 'none'}`);
+        res.status(201).send({
+          success: true,
+          message: 'Package created successfully',
+          package: serialized,
+          id: serialized.id,
+        });
+      } catch (error) {
+        console.error('[packages][POST] failed:', error);
+        res.status(500).send({ message: 'Could not create package. Please try again.' });
+      }
+    });
+
+    app.patch('/api/packages/:id', verifyToken, verifyRole(['manager', 'admin']), async (req, res) => {
+      try {
+        const id = toObjectId(req.params.id);
+        if (!id) return res.status(400).send({ message: 'Invalid package ID' });
+
+        const existingPkg = await packagesCollection.findOne({ _id: id });
+        if (!existingPkg) return res.status(404).send({ message: 'Package not found' });
+
+        const appUser = await findAppUserByEmail(req.user.email);
+        logPackageAuth('PATCH', req, appUser, existingPkg);
+
+        // If manager, verify ownership against the app user id (fallback: auth user id).
+        if (req.user.role === 'manager') {
+          const ownerId = managerIdForRequest(req, appUser);
+          if (String(existingPkg.managerId || '') !== ownerId) {
+            console.warn(`[packages][PATCH] ownership denied for ${req.user.email}: packageManagerId=${existingPkg.managerId || 'none'}, currentManagerId=${ownerId}`);
+            return res.status(403).send({ message: 'Forbidden: You do not own this package' });
+          }
+        }
+
+        const { fields, error } = extractPackageFields(req.body);
+        if (error) return res.status(400).send({ message: error });
+
+        const nextMinGuests = fields.minGuests ?? (Number(existingPkg.minGuests) || 1);
+        const nextMaxGuests = fields.maxGuests ?? (Number(existingPkg.maxGuests) || Math.max(10000, nextMinGuests));
+        if (nextMaxGuests < nextMinGuests) {
+          return res.status(400).send({ message: 'Maximum guests must be greater than or equal to minimum guests' });
+        }
+
+        // Managers cannot move a package to another manager; admins may assign one.
+        if (req.user.role === 'manager') {
+          delete fields.managerId;
+          delete fields.managerName;
+        } else if (req.body.managerId !== undefined) {
+          if (!req.body.managerId) {
+            fields.managerId = '';
+            fields.managerName = '';
+          } else {
+            const assignment = await findManagerAssignment(req.body.managerId);
+            if (!assignment) return res.status(400).send({ message: 'Selected manager was not found' });
+            fields.managerId = assignment.managerId;
+            fields.managerName = assignment.managerName;
+          }
+        }
+
+        const updateData = { ...fields, updatedAt: new Date() };
+        delete updateData._id;
+        delete updateData.id;
+        await packagesCollection.updateOne({ _id: id }, { $set: updateData });
+
+        const [savedDoc, categoryDocs] = await Promise.all([
+          packagesCollection.findOne({ _id: id }),
+          categoriesCollection.find({}).toArray(),
+        ]);
+        const serialized = serializePackage(savedDoc, categoryDocs);
+        res.send({
+          success: true,
+          message: 'Package updated successfully',
+          package: serialized,
+        });
+      } catch (error) {
+        console.error('[packages][PATCH] failed:', error);
+        res.status(500).send({ message: 'Could not update package. Please try again.' });
+      }
+    });
+
+    app.delete('/api/packages/:id', verifyToken, verifyRole(['manager', 'admin']), async (req, res) => {
+      try {
+        const id = toObjectId(req.params.id);
+        if (!id) return res.status(400).send({ message: 'Invalid package ID' });
+
+        const existingPkg = await packagesCollection.findOne({ _id: id });
+        if (!existingPkg) return res.status(404).send({ message: 'Package not found' });
+
+        const appUser = await findAppUserByEmail(req.user.email);
+        logPackageAuth('DELETE', req, appUser, existingPkg);
+
+        // If manager, verify ownership against the app user id (fallback: auth user id).
+        if (req.user.role === 'manager') {
+          const ownerId = managerIdForRequest(req, appUser);
+          if (String(existingPkg.managerId || '') !== ownerId) {
+            return res.status(403).send({ message: 'Forbidden: You do not own this package' });
+          }
+        }
+
+        const packageIdString = existingPkg._id.toString();
+        const bookingCount = await bookingsCollection.countDocuments({ packageId: packageIdString });
+        if (bookingCount > 0) {
+          // Keep the package as an archived record so past bookings stay readable.
+          await packagesCollection.updateOne(
+            { _id: id },
+            { $set: { status: 'archived', updatedAt: new Date() } }
+          );
+          const [savedDoc, categoryDocs] = await Promise.all([
+            packagesCollection.findOne({ _id: id }),
+            categoriesCollection.find({}).toArray(),
+          ]);
+          return res.send({
+            success: true,
+            archived: true,
+            message: 'Package archived to keep historical bookings intact.',
+            package: serializePackage(savedDoc, categoryDocs),
+          });
+        }
+
+        await packagesCollection.deleteOne({ _id: id });
+        res.send({
+          success: true,
+          archived: false,
+          message: 'Package deleted successfully',
+        });
+      } catch (error) {
+        console.error('[packages][DELETE] failed:', error);
+        res.status(500).send({ message: 'Could not delete package. Please try again.' });
+      }
     });
 
     // ---------------------------------------------------------
     // Task 5: Booking & Price Calculation (Security)
     // ---------------------------------------------------------
-    app.post('/api/bookings', verifyToken, async (req, res) => {
-      const { packageId, guestCount, eventDate, location, eventType, specialRequirements } = req.body;
-      const pkgId = toObjectId(packageId);
-      if (!pkgId) {
-        return res.status(400).send({ message: 'Invalid or missing packageId' });
+    const makeBookingReference = async () => {
+      const now = new Date();
+      const year = String(now.getFullYear()).slice(-2);
+      const month = String(now.getMonth() + 1).padStart(2, '0');
+      let reference = '';
+      // Try a few times so the human-readable reference stays unique.
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const candidate = `CP-${year}${month}-${Math.floor(1000 + Math.random() * 9000)}`;
+        const exists = await bookingsCollection.findOne({ reference: candidate }, { projection: { _id: 1 } });
+        if (!exists) {
+          reference = candidate;
+          break;
+        }
       }
-      const guests = parseInt(guestCount);
-      if (isNaN(guests) || guests <= 0) {
-        return res.status(400).send({ message: 'Invalid guestCount' });
+      return reference || `CP-${year}${month}-${Date.now().toString().slice(-4)}`;
+    };
+
+    const authIdMap = async () => {
+      const authUsers = await authUsersCollection.find({}, { projection: { _id: 1, email: 1 } }).toArray();
+      return new Map(authUsers.filter((u) => u.email).map((u) => [String(u.email).toLowerCase(), u._id.toString()]));
+    };
+
+    app.get('/api/bookings', verifyToken, async (req, res) => {
+      try {
+        const [allBookings, emailMap] = await Promise.all([
+          bookingsCollection.find({}).sort({ createdAt: -1 }).toArray(),
+          authIdMap(),
+        ]);
+        const viewerEmail = String(req.user.email || '').toLowerCase();
+        let visible = allBookings;
+        if (req.user.role === 'customer') {
+          visible = allBookings.filter((b) => String(b.customerEmail || '').toLowerCase() === viewerEmail);
+        } else if (req.user.role === 'manager') {
+          const appUser = await findAppUserByEmail(req.user.email);
+          const managerId = managerIdForRequest(req, appUser);
+          visible = allBookings.filter((b) => String(b.managerId || '') === managerId);
+        }
+        res.send({ bookings: visible.map((b) => serializeBooking(b, emailMap)) });
+      } catch (error) {
+        console.error('[bookings][GET] failed:', error);
+        res.status(500).send({ message: 'Could not load bookings' });
       }
+    });
 
-      // ডাটাবেস থেকে প্যাকেজটি খুঁজে আনা (নিরাপত্তার জন্য)
-      const cateringPackage = await packagesCollection.findOne({ _id: pkgId });
-      if (!cateringPackage) {
-        return res.status(404).send({ message: 'Package not found' });
+    app.post('/api/bookings', verifyToken, verifyRole(['customer']), async (req, res) => {
+      try {
+        const { packageId, guestCount, eventDate, location, eventType, specialRequirements } = req.body;
+        const pkgId = toObjectId(packageId);
+        if (!pkgId) {
+          return res.status(400).send({ message: 'Invalid or missing packageId' });
+        }
+        const guests = parseInt(guestCount, 10);
+        if (Number.isNaN(guests) || guests <= 0) {
+          return res.status(400).send({ message: 'Invalid guestCount' });
+        }
+        if (eventDate !== undefined && eventDate !== '' && !/^\d{4}-\d{2}-\d{2}$/.test(String(eventDate))) {
+          return res.status(400).send({ message: 'Invalid eventDate. Use YYYY-MM-DD' });
+        }
+
+        // ডাটাবেস থেকে প্যাকেজটি খুঁজে আনা (নিরাপত্তার জন্য)
+        const cateringPackage = await packagesCollection.findOne({ _id: pkgId });
+        if (!cateringPackage) {
+          return res.status(404).send({ message: 'Package not found' });
+        }
+        if (normalizePackageStatus(cateringPackage.status) !== 'published') {
+          return res.status(400).send({ message: "This package isn't currently accepting bookings." });
+        }
+        if (cateringPackage.minGuests && guests < cateringPackage.minGuests) {
+          return res.status(400).send({ message: `Minimum guests required is ${cateringPackage.minGuests}` });
+        }
+        if (cateringPackage.maxGuests && guests > cateringPackage.maxGuests) {
+          return res.status(400).send({ message: `Maximum guests allowed is ${cateringPackage.maxGuests}` });
+        }
+
+        // সার্ভার সাইডে টোটাল প্রাইস হিসাব করা (যাতে কেউ ফ্রন্টএন্ডে প্রাইস পাল্টাতে না পারে)
+        const pricePerPerson = Number(cateringPackage.pricePerPerson) || 0;
+        const totalAmount = pricePerPerson * guests;
+
+        // Assign a manager if the package has one, otherwise the first manager available
+        let assignedManagerId = cateringPackage.managerId ? String(cateringPackage.managerId) : '';
+        if (!assignedManagerId) {
+          const anyMgr = await usersCollection.findOne({ role: 'manager' });
+          if (anyMgr) {
+            const authForMgr = await findAuthUserByEmail(anyMgr.email);
+            assignedManagerId = managerRecordId(anyMgr, authForMgr);
+          }
+        }
+
+        const newBooking = {
+          reference: await makeBookingReference(),
+          packageId: pkgId.toString(),
+          packageName: cateringPackage.title || cateringPackage.name || 'Catering package',
+          customerEmail: req.user.email,
+          customerId: req.user.id,
+          guestCount: guests,
+          pricePerPerson,
+          totalAmount,
+          eventDate: eventDate || new Date().toISOString().slice(0, 10),
+          location: String(location || 'Main Venue').trim(),
+          eventType: String(eventType || 'Catering Event').trim(),
+          specialRequirements: String(specialRequirements || '').trim(),
+          managerId: assignedManagerId || null,
+          status: 'pending',
+          paymentStatus: 'unpaid',
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+
+        const result = await bookingsCollection.insertOne(newBooking);
+        const emailMap = await authIdMap();
+        const serialized = serializeBooking({ ...newBooking, _id: result.insertedId }, emailMap);
+        res.status(201).send({
+          success: true,
+          message: 'Booking request sent to the caterer.',
+          booking: serialized,
+          ...serialized,
+        });
+      } catch (error) {
+        console.error('[bookings][POST] failed:', error);
+        res.status(500).send({ message: 'Could not create booking. Please try again.' });
       }
-
-      if (cateringPackage.minGuests && guests < cateringPackage.minGuests) {
-        return res.status(400).send({ message: `Minimum guests required is ${cateringPackage.minGuests}` });
-      }
-      if (cateringPackage.maxGuests && guests > cateringPackage.maxGuests) {
-        return res.status(400).send({ message: `Maximum guests allowed is ${cateringPackage.maxGuests}` });
-      }
-
-      // সার্ভার সাইডে টোটাল প্রাইস হিসাব করা (যাতে কেউ ফ্রন্টএন্ডে প্রাইস পাল্টাতে না পারে)
-      const totalAmount = cateringPackage.pricePerPerson * guests;
-
-      // Assign a manager if the package has one, otherwise the first manager available
-      let assignedManagerId = cateringPackage.managerId || null;
-      if (!assignedManagerId) {
-        const anyMgr = await usersCollection.findOne({ role: 'manager' });
-        if (anyMgr) assignedManagerId = anyMgr._id.toString();
-      }
-
-      const newBooking = {
-        packageId,
-        packageName: cateringPackage.name,
-        customerEmail: req.user.email,
-        guestCount: guests,
-        totalAmount,
-        eventDate: eventDate || new Date().toISOString().slice(0, 10),
-        location: location || 'Main Venue',
-        eventType: eventType || 'Catering Event',
-        specialRequirements: specialRequirements || '',
-        managerId: assignedManagerId,
-        status: 'Pending',
-        paymentStatus: 'Unpaid',
-        createdAt: new Date()
-      };
-
-      const result = await bookingsCollection.insertOne(newBooking);
-      res.status(201).send({ ...newBooking, _id: result.insertedId.toString() });
     });
 
     // Get Single Booking Endpoint
@@ -186,95 +1035,539 @@ async function run() {
         return res.status(404).send({ message: 'Booking not found' });
       }
 
-      const user = await usersCollection.findOne({ email: req.user.email });
-      const userRole = user?.role || 'customer';
+      const appUser = await findAppUserByEmail(req.user.email);
+      const userRole = req.user.role || 'customer';
+      const viewerEmail = String(req.user.email || '').toLowerCase();
 
-      if (userRole === 'customer' && booking.customerEmail !== req.user.email) {
+      if (userRole === 'customer' && String(booking.customerEmail || '').toLowerCase() !== viewerEmail) {
         return res.status(403).send({ message: 'Forbidden access to this booking' });
       }
-      if (userRole === 'manager' && booking.managerId !== user._id.toString()) {
+      if (userRole === 'manager' && String(booking.managerId || '') !== managerIdForRequest(req, appUser)) {
         return res.status(403).send({ message: 'Forbidden access to this booking' });
       }
 
-      res.send({
-        id: booking._id.toString(),
-        reference: booking.reference || `BK-${booking._id.toString().slice(-6).toUpperCase()}`,
-        ...booking,
-        _id: undefined
-      });
+      const emailMap = await authIdMap();
+      res.send(serializeBooking(booking, emailMap));
+    });
+
+    // Customer cancels their own pending booking request.
+    app.patch('/api/bookings/:id/cancel', verifyToken, verifyRole(['customer']), async (req, res) => {
+      try {
+        const bookingId = toObjectId(req.params.id);
+        if (!bookingId) return res.status(400).send({ message: 'Invalid booking id' });
+        const booking = await bookingsCollection.findOne({ _id: bookingId });
+        if (!booking) return res.status(404).send({ message: 'Booking not found' });
+        if (String(booking.customerEmail || '').toLowerCase() !== String(req.user.email || '').toLowerCase()) {
+          return res.status(403).send({ message: 'You can only cancel your own booking.' });
+        }
+        if (normalizeBookingStatus(booking.status) !== 'pending') {
+          return res.status(400).send({ message: 'Only pending requests can be cancelled.' });
+        }
+        await bookingsCollection.updateOne(
+          { _id: bookingId },
+          { $set: { status: 'cancelled', updatedAt: new Date() } }
+        );
+        const updated = await bookingsCollection.findOne({ _id: bookingId });
+        res.send({
+          success: true,
+          message: 'Booking request cancelled.',
+          booking: serializeBooking(updated, await authIdMap()),
+        });
+      } catch (error) {
+        console.error('[bookings][cancel] failed:', error);
+        res.status(500).send({ message: 'Could not cancel booking. Please try again.' });
+      }
+    });
+
+    // Customer pays for a completed event. Payment is simulated but stored in MongoDB.
+    app.post('/api/bookings/:id/pay', verifyToken, verifyRole(['customer']), async (req, res) => {
+      try {
+        const bookingId = toObjectId(req.params.id);
+        if (!bookingId) return res.status(400).send({ message: 'Invalid booking id' });
+        const booking = await bookingsCollection.findOne({ _id: bookingId });
+        if (!booking) return res.status(404).send({ message: 'Booking not found' });
+        if (String(booking.customerEmail || '').toLowerCase() !== String(req.user.email || '').toLowerCase()) {
+          return res.status(403).send({ message: 'You can only pay for your own booking.' });
+        }
+        if (normalizeBookingStatus(booking.status) !== 'completed') {
+          return res.status(400).send({ message: 'Payment becomes available only after the event is completed.' });
+        }
+        if (normalizePaymentStatus(booking.paymentStatus) === 'paid') {
+          return res.status(400).send({ message: 'This booking has already been paid.' });
+        }
+        const existingSuccess = await transactionsCollection.findOne({
+          bookingId: bookingId.toString(),
+          status: 'successful',
+        });
+        if (existingSuccess) {
+          return res.status(400).send({ message: 'A successful payment already exists for this booking.' });
+        }
+        const method = String(req.body?.method || '');
+        if (!PAYMENT_METHODS.includes(method)) {
+          return res.status(400).send({ message: 'Invalid payment method' });
+        }
+        const simulateFailure = Boolean(req.body?.simulateFailure);
+        const cardLast4 = method === 'Card' ? String(req.body?.cardLast4 || '4242').slice(-4) : undefined;
+
+        let txnId = '';
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const candidate = `CP-TXN-${Math.floor(10000 + Math.random() * 90000)}`;
+          const exists = await transactionsCollection.findOne({ transactionId: candidate }, { projection: { _id: 1 } });
+          if (!exists) {
+            txnId = candidate;
+            break;
+          }
+        }
+        if (!txnId) txnId = `CP-TXN-${Date.now()}`;
+
+        const pkg = toObjectId(booking.packageId) ? await packagesCollection.findOne({ _id: toObjectId(booking.packageId) }) : null;
+        const now = new Date();
+        const transactionDoc = {
+          transactionId: txnId,
+          bookingId: bookingId.toString(),
+          customerId: req.user.id,
+          customerEmail: req.user.email,
+          managerId: booking.managerId ? String(booking.managerId) : '',
+          packageName: pkg?.title || pkg?.name || booking.packageName || 'Catering package',
+          amount: Number(booking.totalAmount) || 0,
+          method,
+          date: now,
+          status: simulateFailure ? 'failed' : 'successful',
+          ...(cardLast4 ? { cardLast4 } : {}),
+          note: simulateFailure
+            ? 'Payment was declined by the issuing bank. No amount was captured.'
+            : 'Full payment received after event completion.',
+          createdAt: now,
+        };
+        await transactionsCollection.insertOne(transactionDoc);
+
+        const bookingUpdate = {
+          paymentStatus: simulateFailure ? 'failed' : 'paid',
+          updatedAt: now,
+          ...(simulateFailure ? {} : { transactionId: txnId }),
+        };
+        await bookingsCollection.updateOne({ _id: bookingId }, { $set: bookingUpdate });
+
+        const [updatedBooking, emailMap] = await Promise.all([
+          bookingsCollection.findOne({ _id: bookingId }),
+          authIdMap(),
+        ]);
+        const transaction = serializeTransaction({ ...transactionDoc, _id: txnId }, emailMap);
+        const serializedBooking = serializeBooking(updatedBooking, emailMap);
+
+        if (simulateFailure) {
+          return res.send({
+            success: false,
+            failed: true,
+            message: `Payment failed (ref ${txnId}). No amount was captured — you can try again.`,
+            transaction,
+            booking: serializedBooking,
+          });
+        }
+        res.send({
+          success: true,
+          message: 'Payment successful. Your receipt is ready.',
+          transaction,
+          booking: serializedBooking,
+        });
+      } catch (error) {
+        console.error('[bookings][pay] failed:', error);
+        res.status(500).send({ message: 'Could not process payment. Please try again.' });
+      }
     });
 
     // ---------------------------------------------------------
     // Task 3: Advanced Analytics & Admin Overview (MongoDB)
     // ---------------------------------------------------------
     app.get('/api/admin/overview', verifyToken, verifyRole(['admin']), async (req, res) => {
-      const users = await usersCollection.find({}).toArray();
-      const packages = await packagesCollection.find({}).toArray();
-      const bookings = await bookingsCollection.find({}).sort({ createdAt: -1 }).toArray();
+      try {
+        const state = await buildWorkspaceState(req.user);
+        const bookings = state.bookings;
+        const packages = state.packages;
+        const transactions = state.transactions;
+        const customers = state.users
+          .filter((u) => u.role === 'customer')
+          .map((u) => ({
+            id: u.id,
+            name: u.name,
+            email: u.email,
+            avatar: u.avatar || '',
+            status: u.status === 'active' ? 'active' : 'inactive',
+            joinedAt: u.joinedAt,
+          }));
+        const managers = state.managers.map((m) => ({
+          id: m.id,
+          businessName: m.businessName,
+          name: m.name,
+          email: m.email,
+          status: m.accountStatus || m.status,
+          createdAt: m.joinedAt,
+        }));
 
-      const customers = users.filter(u => u.role === 'customer' || !u.role);
-      const managers = users.filter(u => u.role === 'manager');
-
-      const paidBookings = bookings.filter(b => b.paymentStatus === 'Paid' || b.paymentStatus === 'successful' || b.paymentStatus === 'Paid');
-      const revenueReceived = paidBookings.reduce((sum, b) => sum + (b.totalAmount || 0), 0);
-      const completedEvents = bookings.filter(b => (b.status || '').toLowerCase() === 'completed').length;
-
-      const statusCounts = {};
-      bookings.forEach(b => {
-        const st = (b.status || 'pending').toLowerCase();
-        statusCounts[st] = (statusCounts[st] || 0) + 1;
-      });
-
-      const packageCounts = {};
-      bookings.forEach(b => {
-        if (b.packageName) {
-          packageCounts[b.packageName] = (packageCounts[b.packageName] || 0) + 1;
+        const paidBookings = bookings.filter((b) => b.paymentStatus === 'paid');
+        const revenueReceived = paidBookings.reduce((sum, b) => sum + (Number(b.totalAmount) || 0), 0);
+        const completedEvents = bookings.filter((b) => b.status === 'completed').length;
+        const statusCounts = {};
+        for (const booking of bookings) {
+          statusCounts[booking.status] = (statusCounts[booking.status] || 0) + 1;
         }
-      });
 
-      const popularPackages = Object.entries(packageCounts)
-        .map(([name, count]) => {
-          const pkg = packages.find(p => p.name === name) || packages[0];
-          return {
-            pkg: {
-              id: pkg?._id?.toString() || name,
-              title: pkg?.name || name,
-              image: pkg?.image || "https://images.unsplash.com/photo-1555244162-803834f70033?w=500&auto=format&fit=crop&q=60",
-              categoryId: pkg?.category || "general",
-            },
-            bookingsCount: count,
-            managerName: pkg?.managerName || "CaterPro Partner"
-          };
-        })
-        .sort((a, b) => b.bookingsCount - a.bookingsCount)
-        .slice(0, 5);
+        // Six-month series calculated from real bookings and successful transactions.
+        const bookingSeries = [];
+        const revenueSeries = [];
+        const now = new Date();
+        for (let offset = 5; offset >= 0; offset -= 1) {
+          const monthDate = new Date(now.getFullYear(), now.getMonth() - offset, 1);
+          const key = `${monthDate.getFullYear()}-${String(monthDate.getMonth() + 1).padStart(2, '0')}`;
+          const label = monthDate.toLocaleString('en-US', { month: 'short' });
+          bookingSeries.push({
+            key,
+            label,
+            value: bookings.filter((b) => toIsoDateOrNow(b.createdAt).slice(0, 7) === key).length,
+          });
+          revenueSeries.push({
+            key,
+            label,
+            value: transactions
+              .filter((txn) => txn.status === 'successful' && toIsoDateOrNow(txn.date).slice(0, 7) === key)
+              .reduce((sum, txn) => sum + (Number(txn.amount) || 0), 0),
+          });
+        }
+
+        const packageById = new Map(packages.map((p) => [p.id, p]));
+        const managerById = new Map(managers.map((m) => [m.id, m]));
+        const packageCounts = new Map();
+        for (const booking of bookings) {
+          const key = booking.packageId || booking.packageName || 'unknown';
+          if (!packageCounts.has(key)) packageCounts.set(key, { booking, count: 0 });
+          packageCounts.get(key).count += 1;
+        }
+        const popularPackages = [...packageCounts.values()]
+          .map(({ booking, count }) => {
+            const pkg = packageById.get(booking.packageId);
+            const manager = managerById.get(booking.managerId) || managerById.get(pkg?.managerId || '');
+            return {
+              pkg: pkg
+                ? { id: pkg.id, title: pkg.title, image: pkg.image || '', categoryId: pkg.categoryId || '' }
+                : {
+                    id: booking.packageId || booking.packageName || 'removed',
+                    title: booking.packageName || 'Removed package',
+                    image: '',
+                    categoryId: '',
+                  },
+              bookingsCount: count,
+              managerName: manager?.businessName || 'Unassigned',
+            };
+          })
+          .sort((a, b) => b.bookingsCount - a.bookingsCount)
+          .slice(0, 5);
+
+        const transactionCount = (status) => transactions.filter((txn) => txn.status === status).length;
+
+        res.send({
+          stats: {
+            customers: customers.length,
+            managers: managers.length,
+            packages: packages.length,
+            totalBookings: bookings.length,
+            completedEvents,
+            revenueReceived,
+          },
+          customers,
+          managers,
+          packages: packages.map((p) => ({
+            id: p.id,
+            title: p.title,
+            categoryId: p.categoryId,
+            pricePerPerson: p.pricePerPerson,
+            image: p.image || '',
+            status: p.status,
+          })),
+          bookings,
+          transactions,
+          recentTransactions: transactions.slice(0, 5),
+          revenueSeries,
+          bookingSeries,
+          statusCounts,
+          popularPackages,
+          summary: {
+            successfulTransactions: transactionCount('successful'),
+            pendingTransactions: transactionCount('pending'),
+            failedTransactions: transactionCount('failed'),
+            refundedTransactions: transactionCount('refunded'),
+            averageBookingValue: bookings.length > 0 ? revenueReceived / bookings.length : 0,
+            activeManagers: managers.filter((m) => m.status === 'active').length,
+            publishedPackages: packages.filter((p) => p.status === 'published').length,
+          },
+        });
+      } catch (error) {
+        console.error('[admin][overview] failed:', error);
+        res.status(500).send({ message: 'Could not load admin overview' });
+      }
+    });
+
+    // ---------------------------------------------------------
+    // Admin Manager Approval APIs
+    // ---------------------------------------------------------
+    const serializeManagerAccount = (appUser, authUser) => {
+      // Missing status is treated as pending so unapproved managers cannot sign in.
+      const status = authUser?.status || appUser?.status || 'pending';
+      const createdValue = appUser?.createdAt || authUser?.createdAt;
+      return {
+        id: appUser?._id?.toString() || authUser?._id?.toString() || '',
+        authUserId: authUser?._id?.toString() || null,
+        name: appUser?.name || authUser?.name || appUser?.email || authUser?.email || '',
+        email: appUser?.email || authUser?.email || '',
+        phone: appUser?.phone || authUser?.phone || '',
+        businessName: appUser?.businessName || authUser?.businessName || appUser?.name || authUser?.name || '',
+        status,
+        createdAt: createdValue ? new Date(createdValue).toISOString() : null,
+      };
+    };
+
+    app.get('/api/admin/managers', verifyToken, verifyRole(['admin']), async (req, res) => {
+      const appManagers = await usersCollection.find({ role: 'manager' }).sort({ createdAt: -1 }).toArray();
+      const emails = appManagers.map((m) => m.email).filter(Boolean);
+      const authManagers = emails.length
+        ? await authUsersCollection.find({ email: { $in: emails } }).toArray()
+        : [];
+      const authByEmail = new Map(authManagers.map((u) => [u.email, u]));
+
+      const managers = appManagers.map((appUser) => serializeManagerAccount(appUser, authByEmail.get(appUser.email)));
+
+      // Include Better Auth manager accounts that do not have an app profile yet.
+      const authOnly = await authUsersCollection.find({ role: 'manager', email: { $nin: emails } }).toArray();
+      for (const authUser of authOnly) {
+        managers.push(serializeManagerAccount(null, authUser));
+      }
+
+      managers.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      res.send({ managers });
+    });
+
+    app.patch('/api/admin/managers/:id/status', verifyToken, verifyRole(['admin']), async (req, res) => {
+      const objectId = toObjectId(req.params.id);
+      if (!objectId) {
+        return res.status(400).send({ message: 'Invalid manager id' });
+      }
+      const status = typeof req.body?.status === 'string' ? req.body.status.toLowerCase() : '';
+      if (!['active', 'inactive'].includes(status)) {
+        return res.status(400).send({ message: 'Invalid status. Use active or inactive' });
+      }
+
+      let appManager = await usersCollection.findOne({ _id: objectId, role: 'manager' });
+      let authManager = appManager ? await authUsersCollection.findOne({ email: appManager.email }) : null;
+      if (!appManager && !authManager) {
+        authManager = await authUsersCollection.findOne({ _id: objectId, role: 'manager' });
+        if (authManager) appManager = await usersCollection.findOne({ email: authManager.email });
+      }
+      if (!appManager && !authManager) {
+        return res.status(404).send({ message: 'Manager account not found' });
+      }
+
+      const email = appManager?.email || authManager?.email;
+      const now = new Date();
+      if (appManager) {
+        await usersCollection.updateOne({ _id: appManager._id }, { $set: { status, updatedAt: now } });
+      }
+      const authUser = authManager || (email ? await authUsersCollection.findOne({ email }) : null);
+      if (authUser) {
+        await authUsersCollection.updateOne({ _id: authUser._id }, { $set: { status, updatedAt: now } });
+        if (status !== 'active') {
+          await authSessionsCollection.deleteMany({ userId: authUser._id });
+        }
+      }
 
       res.send({
-        stats: {
-          customers: customers.length,
-          managers: managers.length,
-          packages: packages.length,
-          totalBookings: bookings.length,
-          completedEvents,
-          revenueReceived,
-        },
-        customers: customers.map(c => ({ id: c._id.toString(), name: c.name || c.email, email: c.email, avatar: c.image || c.avatar, status: 'active', joinedAt: c.createdAt || new Date().toISOString() })),
-        managers: managers.map(m => ({ id: m._id.toString(), businessName: m.businessName || m.name || m.email, status: 'active' })),
-        packages: packages.map(p => ({ id: p._id.toString(), title: p.name, categoryId: p.category, pricePerPerson: p.pricePerPerson, image: p.image || "https://images.unsplash.com/photo-1555244162-803834f70033?w=500&auto=format&fit=crop&q=60", status: 'published' })),
-        bookings: bookings.map(b => ({
-          id: b._id.toString(),
-          reference: b.reference || `BK-${b._id.toString().slice(-6).toUpperCase()}`,
-          customerId: b.customerEmail || b.customerId || 'customer@caterpro.com',
-          packageId: b.packageId?.toString() || '',
-          eventType: b.eventType || 'Catering Event',
-          eventDate: b.eventDate || new Date().toISOString().slice(0, 10),
-          totalAmount: b.totalAmount || 0,
-          status: (b.status || 'pending').toLowerCase(),
-          paymentStatus: (b.paymentStatus || 'unpaid').toLowerCase(),
-          createdAt: b.createdAt ? new Date(b.createdAt).toISOString() : new Date().toISOString()
-        })),
-        popularPackages,
-        statusCounts,
+        ok: true,
+        id: appManager?._id?.toString() || authUser?._id?.toString(),
+        email,
+        status,
+      });
+    });
+
+    // ---------------------------------------------------------
+    // Admin Role Management APIs (Admin-only, DB-backed)
+    // ---------------------------------------------------------
+    const serializeRegisteredUser = (authUser, appUser, currentUser) => {
+      const email = authUser?.email || appUser?.email || '';
+      const currentEmail = String(currentUser?.email || '').toLowerCase();
+      const currentId = String(currentUser?.id || '');
+      const id = authUser?._id?.toString() || appUser?._id?.toString() || '';
+      const isSelf =
+        (authUser && String(authUser._id) === currentId) ||
+        (appUser && String(appUser._id) === currentId) ||
+        Boolean(email && currentEmail && email.toLowerCase() === currentEmail);
+
+      return {
+        id,
+        authUserId: authUser?._id?.toString() || null,
+        appUserId: appUser?._id?.toString() || null,
+        name: authUser?.name || appUser?.name || email,
+        email,
+        phone: authUser?.phone || appUser?.phone || '',
+        businessName: authUser?.businessName || appUser?.businessName || '',
+        image: authUser?.image || appUser?.image || appUser?.avatar || '',
+        role: resolveRoleForAccount(authUser, appUser),
+        status: resolveStatusForAccount(authUser, appUser),
+        createdAt: toIsoDate(authUser?.createdAt || appUser?.createdAt),
+        isSelf,
+      };
+    };
+
+    app.get('/api/admin/users', verifyToken, verifyRole(['admin']), async (req, res) => {
+      const [authUsers, appUsers] = await Promise.all([
+        authUsersCollection
+          .find({}, { projection: { name: 1, email: 1, role: 1, status: 1, phone: 1, businessName: 1, image: 1, createdAt: 1 } })
+          .toArray(),
+        usersCollection
+          .find({}, { projection: { name: 1, email: 1, role: 1, status: 1, phone: 1, businessName: 1, image: 1, avatar: 1, createdAt: 1 } })
+          .toArray(),
+      ]);
+
+      const appByEmail = new Map(
+        appUsers
+          .filter((user) => user.email)
+          .map((user) => [String(user.email).toLowerCase(), user])
+      );
+      const seenEmails = new Set();
+      const registeredUsers = [];
+
+      for (const authUser of authUsers) {
+        const emailKey = String(authUser.email || '').toLowerCase();
+        const appUser = emailKey ? appByEmail.get(emailKey) || null : null;
+        if (emailKey) seenEmails.add(emailKey);
+        registeredUsers.push(serializeRegisteredUser(authUser, appUser, req.user));
+      }
+
+      // Include legacy app profiles that do not have a Better Auth user yet.
+      for (const appUser of appUsers) {
+        const emailKey = String(appUser.email || '').toLowerCase();
+        if (emailKey && seenEmails.has(emailKey)) continue;
+        registeredUsers.push(serializeRegisteredUser(null, appUser, req.user));
+      }
+
+      registeredUsers.sort((a, b) => {
+        const dateCompare = String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+        return dateCompare || a.name.localeCompare(b.name);
+      });
+
+      res.send({ users: registeredUsers });
+    });
+
+    app.patch('/api/admin/users/:id/role', verifyToken, verifyRole(['admin']), async (req, res) => {
+      const objectId = toObjectId(req.params.id);
+      if (!objectId) {
+        return res.status(400).send({ message: 'Invalid user id' });
+      }
+
+      const nextRole = typeof req.body?.role === 'string' ? req.body.role.trim().toLowerCase() : '';
+      if (!ROLE_VALUES.includes(nextRole)) {
+        return res.status(400).send({ message: 'Invalid role. Use customer, manager or admin' });
+      }
+
+      let authUser = await authUsersCollection.findOne({ _id: objectId });
+      let appUser = authUser
+        ? await usersCollection.findOne({ email: authUser.email })
+        : await usersCollection.findOne({ _id: objectId });
+
+      if (!authUser && appUser?.email) {
+        authUser = await authUsersCollection.findOne({ email: appUser.email });
+      }
+      if (!authUser && appUser) {
+        appUser = await usersCollection.findOne({ _id: objectId });
+      }
+      if (!authUser && !appUser) {
+        return res.status(404).send({ message: 'User account not found' });
+      }
+
+      const email = authUser?.email || appUser?.email || '';
+      const currentEmail = String(req.user.email || '').toLowerCase();
+      const currentUserId = String(req.user.id || '');
+      const isSelf =
+        (authUser && String(authUser._id) === currentUserId) ||
+        (appUser && String(appUser._id) === currentUserId) ||
+        Boolean(email && currentEmail && email.toLowerCase() === currentEmail);
+
+      if (isSelf) {
+        return res.status(403).send({ message: 'You cannot change your own role' });
+      }
+
+      const previousRole = resolveRoleForAccount(authUser, appUser);
+      if (previousRole === nextRole) {
+        return res.status(400).send({ message: `This user already has the ${roleDisplayName(nextRole)} role` });
+      }
+
+      // Defensive guard: never remove the last remaining admin.
+      if (previousRole === 'admin' && nextRole !== 'admin') {
+        const adminCount = await authUsersCollection.countDocuments({ role: 'admin' });
+        if (adminCount <= 1) {
+          return res.status(400).send({ message: 'At least one admin account must remain' });
+        }
+      }
+
+      const currentStatus = resolveStatusForAccount(authUser, appUser);
+      // Pending accounts become active once an admin assigns a role. Deactivated
+      // accounts stay deactivated so a role change cannot silently reactivate them.
+      const nextStatus = currentStatus === 'inactive' ? 'inactive' : 'active';
+      const now = new Date();
+
+      if (authUser) {
+        await authUsersCollection.updateOne(
+          { _id: authUser._id },
+          { $set: { role: nextRole, status: nextStatus, updatedAt: now } }
+        );
+      }
+
+      if (appUser) {
+        await usersCollection.updateOne(
+          { _id: appUser._id },
+          { $set: { role: nextRole, status: nextStatus, updatedAt: now } }
+        );
+      } else if (email) {
+        await usersCollection.updateOne(
+          { email },
+          {
+            $set: {
+              email,
+              name: authUser.name || authUser.email,
+              role: nextRole,
+              status: nextStatus,
+              phone: authUser.phone || '',
+              businessName: authUser.businessName || '',
+              image: authUser.image || '',
+              updatedAt: now,
+            },
+            $setOnInsert: { createdAt: authUser.createdAt || now },
+          },
+          { upsert: true }
+        );
+        appUser = await usersCollection.findOne({ email });
+      }
+
+      // Better Auth sessions are opaque tokens. Revoke the target user's active
+      // sessions so their next request must re-authenticate with the new role.
+      let sessionsRevoked = 0;
+      if (authUser) {
+        const revokeResult = await authSessionsCollection.deleteMany({ userId: authUser._id });
+        sessionsRevoked = revokeResult.deletedCount || 0;
+      }
+
+      // Re-read the updated documents so the response reflects the saved role.
+      const updatedAuthUser = authUser
+        ? await authUsersCollection.findOne({ _id: authUser._id })
+        : null;
+      const updatedAppUser = email
+        ? await usersCollection.findOne({ email })
+        : appUser;
+
+      res.send({
+        ok: true,
+        message: `${updatedAuthUser?.name || updatedAppUser?.name || email} is now ${roleDisplayName(nextRole)}. Active sessions were signed out.`,
+        previousRole,
+        role: nextRole,
+        sessionsRevoked,
+        user: serializeRegisteredUser(updatedAuthUser, updatedAppUser, req.user),
       });
     });
 
@@ -307,164 +1600,174 @@ async function run() {
     // ---------------------------------------------------------
     // Customer Overview API
     // ---------------------------------------------------------
-    app.get('/api/customer/overview', verifyToken, async (req, res) => {
-      const email = req.user.email;
-      const user = await usersCollection.findOne({ email });
-      const bookings = await bookingsCollection.find({ customerEmail: email }).sort({ createdAt: -1 }).toArray();
-      const packages = await packagesCollection.find({}).toArray();
-      const users = await usersCollection.find({}).toArray();
-      const managers = users.filter(u => u.role === 'manager');
+    app.get('/api/customer/overview', verifyToken, verifyRole(['customer']), async (req, res) => {
+      try {
+        const state = await buildWorkspaceState(req.user);
+        const bookings = state.bookings;
+        const currentUser = state.users.find((u) => u.id === state.currentUserId) || {
+          id: state.currentUserId || req.user.id,
+          name: req.user.name || req.user.email,
+          email: req.user.email,
+          role: req.user.role,
+        };
+        const statusCount = (status) => bookings.filter((b) => b.status === status).length;
+        const paidBookings = bookings.filter((b) => b.paymentStatus === 'paid');
+        const awaitingPayment = bookings.filter((b) => b.status === 'completed' && b.paymentStatus !== 'paid');
+        const today = toIsoDateOrNow(new Date()).slice(0, 10);
+        const upcoming = bookings
+          .filter(
+            (b) =>
+              ['pending', 'confirmed', 'preparation', 'in_progress'].includes(b.status) &&
+              String(b.eventDate || '').slice(0, 10) >= today
+          )
+          .sort((a, b) => String(a.eventDate).localeCompare(String(b.eventDate)))[0] || null;
 
-      const total = bookings.length;
-      const pending = bookings.filter(b => (b.status || '').toLowerCase() === 'pending').length;
-      const confirmed = bookings.filter(b => (b.status || '').toLowerCase() === 'confirmed' || (b.status || '').toLowerCase() === 'active').length;
-      const completed = bookings.filter(b => (b.status || '').toLowerCase() === 'completed').length;
-
-      const paidBookings = bookings.filter(b => (b.paymentStatus || '').toLowerCase() === 'paid' || (b.paymentStatus || '').toLowerCase() === 'successful');
-      const totalPaid = paidBookings.reduce((sum, b) => sum + (b.totalAmount || 0), 0);
-
-      const awaitingPayment = bookings.filter(b => (b.status || '').toLowerCase() === 'completed' && (b.paymentStatus || '').toLowerCase() !== 'paid');
-
-      // Find upcoming event (earliest future confirmed/active booking)
-      const now = new Date();
-      const upcomingBookings = bookings
-        .filter(b => ['confirmed', 'active', 'pending'].includes((b.status || '').toLowerCase()) && new Date(b.eventDate || '') >= now)
-        .sort((a, b) => new Date(a.eventDate) - new Date(b.eventDate));
-      const upcoming = upcomingBookings.length > 0 ? upcomingBookings[0] : null;
-
-      const statusCounts = {};
-      bookings.forEach(b => {
-        const st = (b.status || 'pending').toLowerCase();
-        statusCounts[st] = (statusCounts[st] || 0) + 1;
-      });
-
-      const statusBreakdown = [
-        { key: 'pending', label: 'Pending', value: statusCounts['pending'] || 0 },
-        { key: 'active', label: 'Active / Confirmed', value: (statusCounts['confirmed'] || 0) + (statusCounts['active'] || 0) },
-        { key: 'completed', label: 'Completed', value: statusCounts['completed'] || 0 },
-        { key: 'closed', label: 'Closed / Cancelled', value: (statusCounts['cancelled'] || 0) + (statusCounts['closed'] || 0) },
-      ];
-
-      res.send({
-        currentUser: {
-          id: user?._id?.toString() || '',
-          name: user?.name || email,
-          email: email,
-          role: user?.role || 'customer'
-        },
-        stats: {
-          total,
-          pending,
-          confirmed,
-          completed,
-          totalPaid
-        },
-        bookings: bookings.map(b => ({
-          id: b._id.toString(),
-          reference: b.reference || `BK-${b._id.toString().slice(-6).toUpperCase()}`,
-          customerId: email,
-          packageId: b.packageId?.toString() || '',
-          managerId: b.managerId?.toString() || '',
-          eventType: b.eventType || 'Catering Event',
-          eventDate: b.eventDate || new Date().toISOString().slice(0, 10),
-          totalAmount: b.totalAmount || 0,
-          guestCount: b.guestCount || 0,
-          location: b.location || 'Main Venue',
-          status: (b.status || 'pending').toLowerCase(),
-          paymentStatus: (b.paymentStatus || 'unpaid').toLowerCase(),
-          createdAt: b.createdAt ? new Date(b.createdAt).toISOString() : new Date().toISOString()
-        })),
-        awaitingPayment: awaitingPayment.map(b => ({
-          id: b._id.toString(),
-          reference: b.reference || `BK-${b._id.toString().slice(-6).toUpperCase()}`,
-          customerId: email,
-          packageId: b.packageId?.toString() || '',
-          managerId: b.managerId?.toString() || '',
-          eventType: b.eventType || 'Catering Event',
-          eventDate: b.eventDate || new Date().toISOString().slice(0, 10),
-          totalAmount: b.totalAmount || 0,
-          guestCount: b.guestCount || 0,
-          location: b.location || 'Main Venue',
-          status: (b.status || 'pending').toLowerCase(),
-          paymentStatus: (b.paymentStatus || 'unpaid').toLowerCase(),
-          createdAt: b.createdAt ? new Date(b.createdAt).toISOString() : new Date().toISOString()
-        })),
-        upcoming: upcoming ? {
-          id: upcoming._id.toString(),
-          reference: upcoming.reference || `BK-${upcoming._id.toString().slice(-6).toUpperCase()}`,
-          customerId: email,
-          packageId: upcoming.packageId?.toString() || '',
-          managerId: upcoming.managerId?.toString() || '',
-          eventType: upcoming.eventType || 'Catering Event',
-          eventDate: upcoming.eventDate || new Date().toISOString().slice(0, 10),
-          totalAmount: upcoming.totalAmount || 0,
-          guestCount: upcoming.guestCount || 0,
-          location: upcoming.location || 'Main Venue',
-          status: (upcoming.status || 'pending').toLowerCase(),
-          paymentStatus: (upcoming.paymentStatus || 'unpaid').toLowerCase(),
-          createdAt: upcoming.createdAt ? new Date(upcoming.createdAt).toISOString() : new Date().toISOString()
-        } : null,
-        statusBreakdown,
-        packages: packages.map(p => ({
-          id: p._id.toString(),
-          title: p.name,
-          categoryId: p.category,
-          pricePerPerson: p.pricePerPerson,
-          image: p.image || "https://images.unsplash.com/photo-1555244162-803834f70033?w=500&auto=format&fit=crop&q=60",
-          status: 'published'
-        })),
-        managers: managers.map(m => ({
-          id: m._id.toString(),
-          businessName: m.businessName || m.name || m.email,
-          status: 'active'
-        }))
-      });
+        res.send({
+          currentUser: {
+            id: currentUser.id,
+            name: currentUser.name,
+            email: currentUser.email,
+            role: currentUser.role,
+          },
+          stats: {
+            total: bookings.length,
+            pending: statusCount('pending'),
+            confirmed: statusCount('confirmed') + statusCount('preparation') + statusCount('in_progress'),
+            completed: statusCount('completed'),
+            totalPaid: paidBookings.reduce((sum, b) => sum + (Number(b.totalAmount) || 0), 0),
+          },
+          bookings,
+          awaitingPayment,
+          upcoming,
+          statusBreakdown: [
+            { key: 'pending', label: 'Pending', value: statusCount('pending') },
+            {
+              key: 'active',
+              label: 'Active / Confirmed',
+              value: statusCount('confirmed') + statusCount('preparation') + statusCount('in_progress'),
+            },
+            { key: 'completed', label: 'Completed', value: statusCount('completed') },
+            { key: 'closed', label: 'Closed / Cancelled', value: statusCount('cancelled') + statusCount('rejected') },
+          ],
+          packages: state.packages,
+          managers: state.managers,
+        });
+      } catch (error) {
+        console.error('[customer][overview] failed:', error);
+        res.status(500).send({ message: 'Could not load customer overview' });
+      }
     });
 
     // ---------------------------------------------------------
     // Manager Overview API
     // ---------------------------------------------------------
     app.get('/api/manager/overview', verifyToken, verifyRole(['manager']), async (req, res) => {
-      const email = req.user.email;
-      const user = await usersCollection.findOne({ email });
-      const managerId = user._id.toString();
-      const bookings = await bookingsCollection.find({ managerId: managerId }).sort({ createdAt: -1 }).toArray();
-      const packages = await packagesCollection.find({}).toArray();
+      try {
+        const email = req.user.email;
+        const user = await findAppUserByEmail(email);
+        const authUser = await findAuthUserByEmail(email);
+        if (!user && !authUser) {
+          return res.status(404).send({ message: 'Manager profile is not linked to this account' });
+        }
+        const managerId = managerRecordId(user, authUser);
+        const [rawBookings, rawPackages, rawManagerTransactions, categoryDocs, emailMap] = await Promise.all([
+          bookingsCollection.find({ managerId }).sort({ createdAt: -1 }).toArray(),
+          packagesCollection.find({}).toArray(),
+          transactionsCollection.find({ managerId }).toArray(),
+          categoriesCollection.find({}).toArray(),
+          authIdMap(),
+        ]);
+        const bookings = rawBookings.map((b) => serializeBooking(b, emailMap));
+        // Normalize legacy capitalized transaction statuses before filtering.
+        const rawTransactions = rawManagerTransactions.filter(
+          (txn) => normalizeTransactionStatus(txn.status) === 'successful'
+        );
+        const ownedPackages = rawPackages.filter((p) => String(p.managerId || '') === managerId);
+        const pending = bookings.filter((b) => b.status === 'pending');
+        const activeBookings = bookings.filter((b) =>
+          ['confirmed', 'preparation', 'in_progress'].includes(b.status)
+        );
+        const completed = bookings.filter((b) => b.status === 'completed');
+        const awaiting = completed.filter((b) => b.paymentStatus !== 'paid');
 
-      // Compute analytics, similar to admin/customer overview
-      const stats = {
-          packages: packages.length,
-          totalRequests: bookings.length,
-          pendingRequests: bookings.filter(b => b.status === 'Pending').length,
-          confirmedBookings: bookings.filter(b => b.status === 'Confirmed').length,
-          completedEvents: bookings.filter(b => b.status === 'Completed').length,
-          totalRevenue: bookings.reduce((sum, b) => sum + (b.totalAmount || 0), 0),
-          awaitingCount: bookings.filter(b => b.status === 'Completed' && b.paymentStatus !== 'Paid').length,
-          awaitingAmount: bookings.filter(b => b.status === 'Completed' && b.paymentStatus !== 'Paid').reduce((sum, b) => sum + (b.totalAmount || 0), 0),
-          successfulTransactions: bookings.filter(b => b.paymentStatus === 'Paid').length
-      };
+        // Build the last 6 months of successful payment revenue.
+        const revenueSeries = [];
+        const now = new Date();
+        for (let offset = 5; offset >= 0; offset -= 1) {
+          const monthDate = new Date(now.getFullYear(), now.getMonth() - offset, 1);
+          const key = `${monthDate.getFullYear()}-${String(monthDate.getMonth() + 1).padStart(2, '0')}`;
+          const amount = rawTransactions
+            .filter((txn) => toIsoDateOrNow(txn.date || txn.createdAt).slice(0, 7) === key)
+            .reduce((sum, txn) => sum + (Number(txn.amount) || 0), 0);
+          revenueSeries.push({
+            key,
+            label: monthDate.toLocaleString('en-US', { month: 'short' }),
+            value: amount,
+          });
+        }
+        const currentMonthRevenue = revenueSeries[revenueSeries.length - 1]?.value || 0;
+        const previousMonthRevenue = revenueSeries[revenueSeries.length - 2]?.value || 0;
+        const revenueGrowth = previousMonthRevenue > 0
+          ? ((currentMonthRevenue - previousMonthRevenue) / previousMonthRevenue) * 100
+          : null;
 
-      res.send({
-        stats,
-        recentRequests: bookings.filter(b => b.status === 'Pending').slice(0, 5),
-        upcomingEvents: bookings.filter(b => b.status === 'Confirmed').slice(0, 5),
-        awaitingPayment: bookings.filter(b => b.status === 'Completed' && b.paymentStatus !== 'Paid'),
-        revenueSeries: [], // Need aggregation
-        currentMonthRevenue: 0,
-        revenueGrowth: 0,
-        pipeline: [],
-        packages: packages.map(p => ({
-            id: p._id.toString(),
-            title: p.name,
-            status: 'published'
-        }))
-      });
+        const stageCount = (status) => bookings.filter((b) => b.status === status).length;
+        const pipeline = [
+          { key: 'confirmed', label: 'Confirmed', value: stageCount('confirmed') },
+          { key: 'preparation', label: 'Preparation', value: stageCount('preparation') },
+          { key: 'in_progress', label: 'In Progress', value: stageCount('in_progress') },
+          { key: 'completed', label: 'Completed', value: stageCount('completed') },
+        ];
+
+        // Prevent unused variable lint warnings while keeping totals clear.
+        const totalRevenue = rawTransactions.reduce((sum, txn) => sum + (Number(txn.amount) || 0), 0);
+
+        res.send({
+          currentManager: {
+            id: managerId,
+            name: user?.name || authUser?.name || req.user.name || email,
+            businessName: user?.businessName || authUser?.businessName || user?.name || authUser?.name || '',
+            avatar: user?.avatar || authUser?.image || '',
+            status: resolveStatusForAccount(authUser, user),
+            rating: typeof user?.rating === 'number' ? user.rating : 0,
+          },
+          currentUser: {
+            id: req.user.id,
+            name: req.user.name || user?.name || email,
+            email,
+            role: req.user.role,
+          },
+          stats: {
+            packages: ownedPackages.length,
+            totalRequests: bookings.length,
+            pendingRequests: pending.length,
+            confirmedBookings: activeBookings.length,
+            completedEvents: completed.length,
+            totalRevenue,
+            awaitingCount: awaiting.length,
+            awaitingAmount: awaiting.reduce((sum, b) => sum + b.totalAmount, 0),
+            successfulTransactions: rawTransactions.length,
+          },
+          recentRequests: pending.slice(0, 5),
+          upcomingEvents: activeBookings.slice(0, 5),
+          awaitingPayment: awaiting,
+          revenueSeries,
+          currentMonthRevenue,
+          revenueGrowth,
+          pipeline,
+          packages: ownedPackages.map((p) => serializePackage(p, categoryDocs)),
+        });
+      } catch (error) {
+        console.error('[manager][overview] failed:', error);
+        res.status(500).send({ message: 'Could not load manager overview' });
+      }
     });
 
     // ---------------------------------------------------------
     // Manager Decision API
     // ---------------------------------------------------------
     app.post('/api/manager/bookings/:id/decision', verifyToken, verifyRole(['manager']), async (req, res) => {
+      try {
         const bookingId = toObjectId(req.params.id);
         if (!bookingId) {
           return res.status(400).send({ message: 'Invalid booking id' });
@@ -480,18 +1783,352 @@ async function run() {
           return res.status(404).send({ message: 'Booking not found' });
         }
 
-        const user = await usersCollection.findOne({ email: req.user.email });
-        if (booking.managerId && booking.managerId !== user._id.toString()) {
+        const appUser = await findAppUserByEmail(req.user.email);
+        const managerId = managerIdForRequest(req, appUser);
+        if (booking.managerId && String(booking.managerId) !== managerId) {
           return res.status(403).send({ message: 'Forbidden: You do not manage this booking' });
         }
 
-        if (booking.status && booking.status.toLowerCase() !== 'pending') {
+        if (normalizeBookingStatus(booking.status) !== 'pending') {
           return res.status(400).send({ message: `Cannot change decision for booking already in status: ${booking.status}` });
         }
 
-        const status = normalized === 'confirmed' ? 'Confirmed' : 'Rejected';
-        const result = await bookingsCollection.updateOne({ _id: bookingId }, { $set: { status: status, updatedAt: new Date() } });
-        res.send({ message: `Booking successfully ${normalized}`, modifiedCount: result.modifiedCount });
+        const result = await bookingsCollection.updateOne(
+          { _id: bookingId },
+          { $set: { status: normalized, updatedAt: new Date() } }
+        );
+        const updated = await bookingsCollection.findOne({ _id: bookingId });
+        res.send({
+          success: true,
+          message: `Booking successfully ${normalized}`,
+          modifiedCount: result.modifiedCount,
+          booking: serializeBooking(updated, await authIdMap()),
+        });
+      } catch (error) {
+        console.error('[manager][decision] failed:', error);
+        res.status(500).send({ message: 'Could not update booking decision' });
+      }
+    });
+
+    // Manager advances an accepted event: confirmed -> preparation -> in_progress -> completed.
+    app.post('/api/manager/bookings/:id/advance', verifyToken, verifyRole(['manager']), async (req, res) => {
+      try {
+        const bookingId = toObjectId(req.params.id);
+        if (!bookingId) return res.status(400).send({ message: 'Invalid booking id' });
+        const booking = await bookingsCollection.findOne({ _id: bookingId });
+        if (!booking) return res.status(404).send({ message: 'Booking not found' });
+
+        const appUser = await findAppUserByEmail(req.user.email);
+        const managerId = managerIdForRequest(req, appUser);
+        if (String(booking.managerId || '') !== managerId) {
+          return res.status(403).send({ message: 'Forbidden: You do not manage this booking' });
+        }
+
+        const currentStatus = normalizeBookingStatus(booking.status);
+        const nextStatusMap = {
+          confirmed: { next: 'preparation', message: 'Event moved to Preparation.' },
+          preparation: { next: 'in_progress', message: 'Event service is now In Progress.' },
+          in_progress: { next: 'completed', message: 'Event marked Completed. The customer can now pay.' },
+        };
+        const transition = nextStatusMap[currentStatus];
+        if (!transition) {
+          return res.status(400).send({ message: 'This event can no longer be advanced.' });
+        }
+
+        await bookingsCollection.updateOne(
+          { _id: bookingId },
+          { $set: { status: transition.next, updatedAt: new Date() } }
+        );
+        const updated = await bookingsCollection.findOne({ _id: bookingId });
+        res.send({
+          success: true,
+          message: transition.message,
+          booking: serializeBooking(updated, await authIdMap()),
+        });
+      } catch (error) {
+        console.error('[manager][advance] failed:', error);
+        res.status(500).send({ message: 'Could not advance event stage' });
+      }
+    });
+
+    // ---------------------------------------------------------
+    // Role-aware workspace bootstrap (real MongoDB data only)
+    // ---------------------------------------------------------
+    app.get('/api/workspace', optionalAuth, async (req, res) => {
+      try {
+        const state = await buildWorkspaceState(req.user || null);
+        res.send({ state });
+      } catch (error) {
+        console.error('[workspace] failed:', error);
+        res.status(500).send({ message: 'Could not load workspace data' });
+      }
+    });
+
+    // ---------------------------------------------------------
+    // Categories CRUD (real MongoDB `categories` collection)
+    // ---------------------------------------------------------
+    app.get('/api/categories', async (req, res) => {
+      try {
+        const docs = await categoriesCollection.find({}).toArray();
+        const categories = docs.map(serializeCategory).sort((a, b) => a.name.localeCompare(b.name));
+        res.send({ categories });
+      } catch (error) {
+        console.error('[categories][GET] failed:', error);
+        res.status(500).send({ message: 'Could not load categories' });
+      }
+    });
+
+    app.post('/api/categories', verifyToken, verifyRole(['admin']), async (req, res) => {
+      try {
+        const name = String(req.body?.name || '').trim();
+        const description = String(req.body?.description || '').trim();
+        const image = String(req.body?.image || '').trim();
+        const icon = CATEGORY_ICONS.includes(req.body?.icon) ? req.body.icon : 'home';
+        if (name.length < 3) return res.status(400).send({ message: 'Category name must be at least 3 characters.' });
+        if (!description) return res.status(400).send({ message: 'Please add a short description.' });
+        const duplicate = await categoriesCollection.findOne({ name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' } });
+        if (duplicate) return res.status(400).send({ message: 'A category with this name already exists.' });
+
+        const now = new Date();
+        const doc = {
+          name,
+          slug: slugify(name),
+          description,
+          image,
+          icon,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const result = await categoriesCollection.insertOne(doc);
+        const saved = await categoriesCollection.findOne({ _id: result.insertedId });
+        res.status(201).send({
+          success: true,
+          message: 'Category created.',
+          category: serializeCategory(saved),
+        });
+      } catch (error) {
+        console.error('[categories][POST] failed:', error);
+        res.status(500).send({ message: 'Could not create category' });
+      }
+    });
+
+    app.patch('/api/categories/:id', verifyToken, verifyRole(['admin']), async (req, res) => {
+      try {
+        const id = toObjectId(req.params.id);
+        if (!id) return res.status(400).send({ message: 'Invalid category id' });
+        const existing = await categoriesCollection.findOne({ _id: id });
+        if (!existing) return res.status(404).send({ message: 'Category not found' });
+
+        const name = req.body?.name !== undefined ? String(req.body.name).trim() : existing.name;
+        const description = req.body?.description !== undefined ? String(req.body.description).trim() : existing.description;
+        const image = req.body?.image !== undefined ? String(req.body.image).trim() : existing.image;
+        const icon = CATEGORY_ICONS.includes(req.body?.icon) ? req.body.icon : existing.icon;
+        if (name.length < 3) return res.status(400).send({ message: 'Category name must be at least 3 characters.' });
+        if (!description) return res.status(400).send({ message: 'Please add a short description.' });
+
+        const duplicate = await categoriesCollection.findOne({
+          name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' },
+          _id: { $ne: id },
+        });
+        if (duplicate) return res.status(400).send({ message: 'A category with this name already exists.' });
+
+        const previousName = existing.name;
+        await categoriesCollection.updateOne(
+          { _id: id },
+          { $set: { name, slug: slugify(name), description, image, icon, updatedAt: new Date() } }
+        );
+        // Keep packages linked by category name in sync when a category is renamed.
+        if (previousName && previousName !== name) {
+          await packagesCollection.updateMany(
+            { $or: [{ category: previousName }, { categoryId: previousName }, { categoryId: id.toString() }] },
+            { $set: { category: name, categoryId: name, updatedAt: new Date() } }
+          );
+        }
+        const saved = await categoriesCollection.findOne({ _id: id });
+        res.send({
+          success: true,
+          message: 'Category updated.',
+          category: serializeCategory(saved),
+        });
+      } catch (error) {
+        console.error('[categories][PATCH] failed:', error);
+        res.status(500).send({ message: 'Could not update category' });
+      }
+    });
+
+    app.delete('/api/categories/:id', verifyToken, verifyRole(['admin']), async (req, res) => {
+      try {
+        const id = toObjectId(req.params.id);
+        if (!id) return res.status(400).send({ message: 'Invalid category id' });
+        const existing = await categoriesCollection.findOne({ _id: id });
+        if (!existing) return res.status(404).send({ message: 'Category not found' });
+
+        const linkedCount = await packagesCollection.countDocuments({
+          $or: [
+            { categoryId: id.toString() },
+            { category: id.toString() },
+            { categoryId: existing.name },
+            { category: existing.name },
+          ],
+        });
+        if (linkedCount > 0) {
+          return res.status(400).send({
+            message: `This category still has ${linkedCount} package${linkedCount > 1 ? 's' : ''}. Move or remove them first.`,
+          });
+        }
+        await categoriesCollection.deleteOne({ _id: id });
+        res.send({ success: true, message: 'Category deleted.' });
+      } catch (error) {
+        console.error('[categories][DELETE] failed:', error);
+        res.status(500).send({ message: 'Could not delete category' });
+      }
+    });
+
+    // ---------------------------------------------------------
+    // Profile APIs (Better Auth `user` + app `users`)
+    // ---------------------------------------------------------
+    app.patch('/api/profile', verifyToken, async (req, res) => {
+      try {
+        const authUser = await findAuthUserByEmail(req.user.email);
+        const appUser = await findAppUserByEmail(req.user.email);
+        const email = authUser?.email || appUser?.email || req.user.email;
+        const patch = req.body || {};
+
+        const name = patch.name !== undefined ? String(patch.name).trim() : (authUser?.name || appUser?.name || '');
+        if (!name) return res.status(400).send({ message: 'Name is required' });
+        const phone = patch.phone !== undefined ? String(patch.phone).trim() : (authUser?.phone || appUser?.phone || '');
+        const address = patch.address !== undefined ? String(patch.address).trim() : (appUser?.address || appUser?.businessAddress || '');
+        const avatar = patch.avatar !== undefined ? String(patch.avatar).trim() : (authUser?.image || appUser?.avatar || appUser?.image || '');
+
+        const now = new Date();
+        if (authUser) {
+          await authUsersCollection.updateOne(
+            { _id: authUser._id },
+            { $set: { name, phone, image: avatar || null, updatedAt: now } }
+          );
+        }
+        if (appUser) {
+          await usersCollection.updateOne(
+            { _id: appUser._id },
+            { $set: { name, phone, address, avatar, image: avatar, updatedAt: now } }
+          );
+        } else {
+          await usersCollection.insertOne({
+            email,
+            name,
+            phone,
+            address,
+            avatar,
+            image: avatar,
+            role: resolveRoleForAccount(authUser, null),
+            status: resolveStatusForAccount(authUser, null),
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+
+        const [updatedAuth, updatedApp] = await Promise.all([
+          findAuthUserByEmail(email),
+          findAppUserByEmail(email),
+        ]);
+        const managerId = resolveRoleForAccount(updatedAuth, updatedApp) === 'manager'
+          ? managerRecordId(updatedApp, updatedAuth)
+          : undefined;
+        res.send({
+          success: true,
+          message: 'Profile updated successfully.',
+          user: serializeWorkspaceUser({ authUser: updatedAuth, appUser: updatedApp, managerId }),
+        });
+      } catch (error) {
+        console.error('[profile][PATCH] failed:', error);
+        res.status(500).send({ message: 'Could not update profile' });
+      }
+    });
+
+    app.patch('/api/manager/profile', verifyToken, verifyRole(['manager']), async (req, res) => {
+      try {
+        const authUser = await findAuthUserByEmail(req.user.email);
+        const appUser = await findAppUserByEmail(req.user.email);
+        const email = authUser?.email || appUser?.email || req.user.email;
+        const patch = req.body || {};
+
+        const name = patch.name !== undefined ? String(patch.name).trim() : (appUser?.name || authUser?.name || '');
+        if (!name) return res.status(400).send({ message: 'Manager name is required' });
+        const phone = patch.phone !== undefined ? String(patch.phone).trim() : (appUser?.phone || authUser?.phone || '');
+        const avatar = patch.avatar !== undefined ? String(patch.avatar).trim() : (appUser?.avatar || appUser?.image || authUser?.image || '');
+
+        const managerFields = {
+          name,
+          phone,
+          avatar,
+          image: avatar,
+          businessName: patch.businessName !== undefined ? String(patch.businessName).trim() : (appUser?.businessName || ''),
+          businessDescription: patch.businessDescription !== undefined ? String(patch.businessDescription).trim() : (appUser?.businessDescription || ''),
+          businessAddress: patch.businessAddress !== undefined ? String(patch.businessAddress).trim() : (appUser?.businessAddress || appUser?.address || ''),
+          contactNumber: patch.contactNumber !== undefined ? String(patch.contactNumber).trim() : (appUser?.contactNumber || phone),
+          responseTime: patch.responseTime !== undefined ? String(patch.responseTime).trim() : (appUser?.responseTime || ''),
+          businessImage: patch.businessImage !== undefined ? String(patch.businessImage).trim() : (appUser?.businessImage || ''),
+          updatedAt: new Date(),
+        };
+
+        if (authUser) {
+          await authUsersCollection.updateOne(
+            { _id: authUser._id },
+            { $set: { name, phone, image: avatar || null, updatedAt: new Date() } }
+          );
+        }
+        if (appUser) {
+          await usersCollection.updateOne({ _id: appUser._id }, { $set: managerFields });
+        } else {
+          await usersCollection.insertOne({
+            email,
+            role: 'manager',
+            status: resolveStatusForAccount(authUser, null),
+            createdAt: new Date(),
+            ...managerFields,
+          });
+        }
+
+        const [updatedAuth, updatedApp] = await Promise.all([
+          findAuthUserByEmail(email),
+          findAppUserByEmail(email),
+        ]);
+        res.send({
+          success: true,
+          message: 'Profile updated successfully.',
+          manager: serializeManager(updatedApp, updatedAuth),
+        });
+      } catch (error) {
+        console.error('[manager][profile] failed:', error);
+        res.status(500).send({ message: 'Could not update manager profile' });
+      }
+    });
+
+    // ---------------------------------------------------------
+    // Transactions list (role-scoped)
+    // ---------------------------------------------------------
+    app.get('/api/transactions', verifyToken, async (req, res) => {
+      try {
+        const [allTransactions, emailMap] = await Promise.all([
+          transactionsCollection.find({}).sort({ date: -1, createdAt: -1 }).toArray(),
+          authIdMap(),
+        ]);
+        const viewerEmail = String(req.user.email || '').toLowerCase();
+        let visible = allTransactions;
+        if (req.user.role === 'customer') {
+          visible = allTransactions.filter(
+            (txn) => String(txn.customerEmail || '').toLowerCase() === viewerEmail || String(txn.customerId || '') === req.user.id
+          );
+        } else if (req.user.role === 'manager') {
+          const appUser = await findAppUserByEmail(req.user.email);
+          const managerId = managerIdForRequest(req, appUser);
+          visible = allTransactions.filter((txn) => String(txn.managerId || '') === managerId);
+        }
+        res.send({ transactions: visible.map((txn) => serializeTransaction(txn, emailMap)) });
+      } catch (error) {
+        console.error('[transactions][GET] failed:', error);
+        res.status(500).send({ message: 'Could not load transactions' });
+      }
     });
 
     // হোম রুট
