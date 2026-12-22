@@ -25,6 +25,7 @@ const allowedOrigins = (
   .split(',')
   .map((origin) => origin.trim())
   .filter(Boolean);
+console.log('DEBUG CORS allowedOrigins:', allowedOrigins);
 
 app.use(cors({
   origin(origin, callback) {
