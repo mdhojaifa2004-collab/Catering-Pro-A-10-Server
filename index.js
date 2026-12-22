@@ -9,6 +9,7 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import jwt from 'jsonwebtoken';
+import SSLCommerzPayment from 'sslcommerz-lts';
 
 dotenv.config();
 
@@ -1079,7 +1080,7 @@ async function run() {
       }
     });
 
-    // Customer pays for a completed event. Payment is simulated but stored in MongoDB.
+    // Customer pays for a completed event via SSLCommerz payment gateway.
     app.post('/api/bookings/:id/pay', verifyToken, verifyRole(['customer']), async (req, res) => {
       try {
         const bookingId = toObjectId(req.params.id);
@@ -1095,6 +1096,13 @@ async function run() {
         if (normalizePaymentStatus(booking.paymentStatus) === 'paid') {
           return res.status(400).send({ message: 'This booking has already been paid.' });
         }
+
+        const amount = Number(booking.totalAmount) || 0;
+        if (!amount || amount <= 0) {
+          return res.status(400).send({ message: 'Invalid booking amount.' });
+        }
+
+        // Duplicate payment protection
         const existingSuccess = await transactionsCollection.findOne({
           bookingId: bookingId.toString(),
           status: 'successful',
@@ -1102,16 +1110,11 @@ async function run() {
         if (existingSuccess) {
           return res.status(400).send({ message: 'A successful payment already exists for this booking.' });
         }
-        const method = String(req.body?.method || '');
-        if (!PAYMENT_METHODS.includes(method)) {
-          return res.status(400).send({ message: 'Invalid payment method' });
-        }
-        const simulateFailure = Boolean(req.body?.simulateFailure);
-        const cardLast4 = method === 'Card' ? String(req.body?.cardLast4 || '4242').slice(-4) : undefined;
 
+        // Unique transaction ID
         let txnId = '';
-        for (let attempt = 0; attempt < 5; attempt += 1) {
-          const candidate = `CP-TXN-${Math.floor(10000 + Math.random() * 90000)}`;
+        for (let attempt = 0; attempt < 10; attempt += 1) {
+          const candidate = `CP-TXN-${String(Math.floor(100000 + Math.random() * 900000)).padStart(6, '0')}`;
           const exists = await transactionsCollection.findOne({ transactionId: candidate }, { projection: { _id: 1 } });
           if (!exists) {
             txnId = candidate;
@@ -1120,7 +1123,58 @@ async function run() {
         }
         if (!txnId) txnId = `CP-TXN-${Date.now()}`;
 
-        const pkg = toObjectId(booking.packageId) ? await packagesCollection.findOne({ _id: toObjectId(booking.packageId) }) : null;
+        const pkg = toObjectId(booking.packageId)
+          ? await packagesCollection.findOne({ _id: toObjectId(booking.packageId) })
+          : null;
+
+        const storeId = process.env.SSLCOMMERZ_STORE_ID;
+        const storePass = process.env.SSLCOMMERZ_STORE_PASS;
+        const isLive = String(process.env.SSLCOMMERZ_STORE_IS_LIVE || 'false').toLowerCase() === 'true';
+
+        if (!storeId || !storePass) {
+          return res.status(500).send({ message: 'Payment gateway is not configured on the server.' });
+        }
+
+        const sslcz = new SSLCommerzPayment(storeId, storePass, isLive);
+        const baseUrl = process.env.BACKEND_URL || 'http://localhost:5000';
+        const initData = {
+          total_amount: amount,
+          currency: 'BDT',
+          tran_id: txnId,
+          success_url: `${baseUrl}/api/payment/success`,
+          fail_url: `${baseUrl}/api/payment/fail`,
+          cancel_url: `${baseUrl}/api/payment/cancel`,
+          ipn_url: `${baseUrl}/api/payment/ipn`,
+          shipping_method: 'Courier',
+          product_name: pkg?.title || pkg?.name || booking.packageName || 'Catering package',
+          product_category: 'Catering',
+          product_profile: 'general',
+          cus_name: booking.customerName || req.user.name || 'Customer',
+          cus_email: booking.customerEmail || req.user.email,
+          cus_add1: booking.address || 'Dhaka',
+          cus_add2: '',
+          cus_city: booking.city || 'Dhaka',
+          cus_state: booking.state || 'Dhaka',
+          cus_postcode: booking.postcode || '1000',
+          cus_country: 'Bangladesh',
+          cus_phone: booking.phone || req.user.phone || '01711111111',
+          cus_fax: '',
+          ship_name: booking.customerName || req.user.name || 'Customer',
+          ship_add1: booking.address || 'Dhaka',
+          ship_add2: '',
+          ship_city: booking.city || 'Dhaka',
+          ship_state: booking.state || 'Dhaka',
+          ship_postcode: booking.postcode || 1000,
+          ship_country: 'Bangladesh',
+        };
+
+        const apiResponse = await sslcz.init(initData);
+        const gatewayUrl = apiResponse && apiResponse.GatewayPageURL;
+        if (!gatewayUrl) {
+          console.error('[bookings][pay] SSLCommerz init failed:', apiResponse);
+          return res.status(500).send({ message: 'Could not initialize payment gateway.' });
+        }
+
         const now = new Date();
         const transactionDoc = {
           transactionId: txnId,
@@ -1129,50 +1183,192 @@ async function run() {
           customerEmail: req.user.email,
           managerId: booking.managerId ? String(booking.managerId) : '',
           packageName: pkg?.title || pkg?.name || booking.packageName || 'Catering package',
-          amount: Number(booking.totalAmount) || 0,
-          method,
+          amount,
+          method: 'SSLCommerz',
           date: now,
-          status: simulateFailure ? 'failed' : 'successful',
-          ...(cardLast4 ? { cardLast4 } : {}),
-          note: simulateFailure
-            ? 'Payment was declined by the issuing bank. No amount was captured.'
-            : 'Full payment received after event completion.',
+          status: 'pending',
+          gatewaySessionId: apiResponse.sessionkey || '',
+          note: 'Payment initiated via SSLCommerz gateway.',
           createdAt: now,
         };
         await transactionsCollection.insertOne(transactionDoc);
 
-        const bookingUpdate = {
-          paymentStatus: simulateFailure ? 'failed' : 'paid',
-          updatedAt: now,
-          ...(simulateFailure ? {} : { transactionId: txnId }),
-        };
-        await bookingsCollection.updateOne({ _id: bookingId }, { $set: bookingUpdate });
-
-        const [updatedBooking, emailMap] = await Promise.all([
-          bookingsCollection.findOne({ _id: bookingId }),
-          authIdMap(),
-        ]);
-        const transaction = serializeTransaction({ ...transactionDoc, _id: txnId }, emailMap);
-        const serializedBooking = serializeBooking(updatedBooking, emailMap);
-
-        if (simulateFailure) {
-          return res.send({
-            success: false,
-            failed: true,
-            message: `Payment failed (ref ${txnId}). No amount was captured — you can try again.`,
-            transaction,
-            booking: serializedBooking,
-          });
-        }
-        res.send({
+        const transaction = serializeTransaction({ ...transactionDoc, _id: txnId }, {});
+        return res.send({
           success: true,
-          message: 'Payment successful. Your receipt is ready.',
+          message: 'Payment initialized. Redirecting to SSLCommerz gateway.',
+          gatewayUrl,
+          transactionId: txnId,
           transaction,
-          booking: serializedBooking,
         });
       } catch (error) {
         console.error('[bookings][pay] failed:', error);
         res.status(500).send({ message: 'Could not process payment. Please try again.' });
+      }
+    });
+
+    // ---------------------------------------------------------
+    // SSLCommerz payment callbacks
+    // ---------------------------------------------------------
+    const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
+
+    app.get('/api/payment/success', async (req, res) => {
+      try {
+        const { val_id, tran_id } = req.query;
+        if (!val_id || !tran_id) {
+          return res.redirect(`${frontendUrl}/payment/cancel?error=missing_validation`);
+        }
+
+        const storeId = process.env.SSLCOMMERZ_STORE_ID;
+        const storePass = process.env.SSLCOMMERZ_STORE_PASS;
+        const isLive = String(process.env.SSLCOMMERZ_STORE_IS_LIVE || 'false').toLowerCase() === 'true';
+        const sslcz = new SSLCommerzPayment(storeId, storePass, isLive);
+        const validation = await sslcz.validate({ val_id });
+
+        const txn = await transactionsCollection.findOne({ transactionId: tran_id });
+        if (!txn) {
+          return res.redirect(`${frontendUrl}/payment/cancel?error=transaction_not_found`);
+        }
+
+        const bookingId = toObjectId(txn.bookingId);
+        const booking = bookingId ? await bookingsCollection.findOne({ _id: bookingId }) : null;
+        if (!booking) {
+          return res.redirect(`${frontendUrl}/payment/cancel?error=booking_not_found`);
+        }
+
+        const isSuccessful = validation.status === 'VALID' || validation.status === 'valid';
+        const amountMatches = Number(validation.amount || 0) === Number(txn.amount || 0);
+        const now = new Date();
+
+        if (isSuccessful && amountMatches) {
+          await transactionsCollection.updateOne(
+            { transactionId: tran_id },
+            { $set: { status: 'successful', validatedAt: now, validation } }
+          );
+          await bookingsCollection.updateOne(
+            { _id: bookingId },
+            { $set: { paymentStatus: 'paid', transactionId: tran_id, updatedAt: now } }
+          );
+          return res.redirect(`${frontendUrl}/payment/success?bookingId=${bookingId}&tran_id=${tran_id}`);
+        }
+
+        await transactionsCollection.updateOne(
+          { transactionId: tran_id },
+          { $set: { status: 'failed', validatedAt: now, validation } }
+        );
+        await bookingsCollection.updateOne(
+          { _id: bookingId },
+          { $set: { paymentStatus: 'failed', updatedAt: now } }
+        );
+        return res.redirect(`${frontendUrl}/payment/cancel?error=validation_failed`);
+      } catch (error) {
+        console.error('[payment][success] failed:', error);
+        return res.redirect(`${frontendUrl}/payment/cancel?error=server_error`);
+      }
+    });
+
+    app.get('/api/payment/fail', async (req, res) => {
+      try {
+        const { tran_id, val_id } = req.query;
+        if (tran_id) {
+          const now = new Date();
+          await transactionsCollection.updateOne(
+            { transactionId: tran_id },
+            { $set: { status: 'failed', failedAt: now, val_id } }
+          );
+          const txn = await transactionsCollection.findOne({ transactionId: tran_id });
+          if (txn) {
+            const bookingId = toObjectId(txn.bookingId);
+            if (bookingId) {
+              await bookingsCollection.updateOne({ _id: bookingId }, { $set: { paymentStatus: 'failed', updatedAt: now } });
+            }
+          }
+        }
+        return res.redirect(`${frontendUrl}/payment/cancel?error=payment_failed`);
+      } catch (error) {
+        console.error('[payment][fail] failed:', error);
+        return res.redirect(`${frontendUrl}/payment/cancel?error=server_error`);
+      }
+    });
+
+    app.get('/api/payment/cancel', async (req, res) => {
+      try {
+        const { tran_id } = req.query;
+        if (tran_id) {
+          const now = new Date();
+          await transactionsCollection.updateOne(
+            { transactionId: tran_id },
+            { $set: { status: 'failed', cancelledAt: now } }
+          );
+          const txn = await transactionsCollection.findOne({ transactionId: tran_id });
+          if (txn) {
+            const bookingId = toObjectId(txn.bookingId);
+            if (bookingId) {
+              await bookingsCollection.updateOne({ _id: bookingId }, { $set: { paymentStatus: 'failed', updatedAt: now } });
+            }
+          }
+        }
+        return res.redirect(`${frontendUrl}/payment/cancel?error=payment_cancelled`);
+      } catch (error) {
+        console.error('[payment][cancel] failed:', error);
+        return res.redirect(`${frontendUrl}/payment/cancel?error=server_error`);
+      }
+    });
+
+    app.post('/api/payment/ipn', async (req, res) => {
+      try {
+        const { val_id, tran_id, status, amount } = req.body || {};
+        if (!val_id || !tran_id) {
+          return res.status(400).send({ message: 'Missing IPN fields' });
+        }
+
+        const storeId = process.env.SSLCOMMERZ_STORE_ID;
+        const storePass = process.env.SSLCOMMERZ_STORE_PASS;
+        const isLive = String(process.env.SSLCOMMERZ_STORE_IS_LIVE || 'false').toLowerCase() === 'true';
+        const sslcz = new SSLCommerzPayment(storeId, storePass, isLive);
+        const validation = await sslcz.validate({ val_id });
+
+        const txn = await transactionsCollection.findOne({ transactionId: tran_id });
+        if (!txn) {
+          return res.status(404).send({ message: 'Transaction not found' });
+        }
+
+        const bookingId = toObjectId(txn.bookingId);
+        const booking = bookingId ? await bookingsCollection.findOne({ _id: bookingId }) : null;
+        if (!booking) {
+          return res.status(404).send({ message: 'Booking not found' });
+        }
+
+        const now = new Date();
+        const isSuccessful = validation.status === 'VALID' || validation.status === 'valid';
+        const amountMatches = Number(validation.amount || 0) === Number(txn.amount || 0);
+
+        if (isSuccessful && amountMatches && txn.status !== 'successful') {
+          await transactionsCollection.updateOne(
+            { transactionId: tran_id },
+            { $set: { status: 'successful', validatedAt: now, validation } }
+          );
+          await bookingsCollection.updateOne(
+            { _id: bookingId },
+            { $set: { paymentStatus: 'paid', transactionId: tran_id, updatedAt: now } }
+          );
+          return res.send({ status: 'success' });
+        }
+
+        if (txn.status !== 'successful') {
+          await transactionsCollection.updateOne(
+            { transactionId: tran_id },
+            { $set: { status: 'failed', validatedAt: now, validation } }
+          );
+          await bookingsCollection.updateOne(
+            { _id: bookingId },
+            { $set: { paymentStatus: 'failed', updatedAt: now } }
+          );
+        }
+        return res.send({ status: 'processed' });
+      } catch (error) {
+        console.error('[payment][ipn] failed:', error);
+        res.status(500).send({ message: 'IPN processing failed' });
       }
     });
 
