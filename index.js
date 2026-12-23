@@ -18,6 +18,7 @@ import {
   resolveBookingPayableAmount,
   validationMatchesTransaction as gatewayValidationMatchesTransaction,
 } from './payment-security.js';
+import { GoogleGenAI } from '@google/genai';
 
 dotenv.config();
 
@@ -57,6 +58,34 @@ app.use(express.json()); // JSON বডি পড়ার জন্য
 // SSLCommerz callbacks/IPN arrive as application/x-www-form-urlencoded form posts.
 app.use(express.urlencoded({ extended: false }));
 
+// ---------------------------------------------------------
+// Simple in-memory rate limiter (requests per minute per IP/user).
+// ---------------------------------------------------------
+const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const RATE_LIMIT_MAX = 20;
+const rateLimitBuckets = new Map();
+
+const rateLimiter = (req, res, next) => {
+  const now = Date.now();
+  // Use authenticated user id when available, fall back to IP.
+  const key = (req.user && req.user.id ? `user:${req.user.id}` : `ip:${req.socket.remoteAddress || 'unknown'}`);
+  const bucket = rateLimitBuckets.get(key) || { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
+  if (now > bucket.resetAt) {
+    bucket.count = 0;
+    bucket.resetAt = now + RATE_LIMIT_WINDOW_MS;
+  }
+  bucket.count += 1;
+  rateLimitBuckets.set(key, bucket);
+  res.set('X-RateLimit-Limit', String(RATE_LIMIT_MAX));
+  res.set('X-RateLimit-Remaining', String(Math.max(0, RATE_LIMIT_MAX - bucket.count)));
+  if (bucket.count > RATE_LIMIT_MAX) {
+    return res.status(429).send({ message: 'Too many requests. Please slow down and try again later.' });
+  }
+  next();
+};
+
+app.use(rateLimiter);
+
 const port = process.env.PORT || 5000;
 
 // MongoDB কানেকশন স্ট্রিং
@@ -79,6 +108,24 @@ async function run() {
     const jwksCollection = db.collection("jwks");
 
     console.log("Database connected successfully!");
+
+    // ---------------------------------------------------------
+    // Google AI Studio (Gemini) client — server-side only.
+    // The API key never leaves this process; it is never sent to the frontend.
+    // ---------------------------------------------------------
+    const geminiKey = process.env.GEMINI_API_KEY;
+    const geminiModel = process.env.GEMINI_AI_MODEL || 'gemini-1.5-flash';
+    let ai = null;
+    if (geminiKey) {
+      try {
+        ai = new GoogleGenAI({ apiKey: geminiKey });
+        console.log('Google AI client initialized successfully.');
+      } catch (error) {
+        console.error('Failed to initialize Google AI client:', error);
+      }
+    } else {
+      console.warn('GEMINI_API_KEY is not set; AI chat endpoint will be unavailable.');
+    }
 
     // ---------------------------------------------------------
     // Better Auth JWT Verification using JWKS
@@ -2848,6 +2895,111 @@ async function run() {
       } catch (error) {
         console.error('[transactions][GET] failed:', error);
         res.status(500).send({ message: 'Could not load transactions' });
+      }
+    });
+
+    // ---------------------------------------------------------
+    // AI Chat endpoint — CaterPro Assistant.
+    // Server-side only: the Gemini API key never reaches the frontend.
+    // ---------------------------------------------------------
+    const chatHistory = new Map();
+
+    const getChatHistory = (key) => {
+      const entry = chatHistory.get(key) || { messages: [] };
+      // Keep only the last 12 messages (6 turns) to bound context size.
+      if (entry.messages.length > 12) entry.messages = entry.messages.slice(-12);
+      return entry.messages;
+    };
+
+    const appendChatHistory = (key, role, content) => {
+      const messages = getChatHistory(key);
+      messages.push({ role, content });
+      chatHistory.set(key, { messages });
+    };
+
+    const buildPackageContext = async () => {
+      try {
+        const [packages, categories] = await Promise.all([
+          packagesCollection.find({ status: { $regex: '^published$', $options: 'i' } }).limit(50).toArray(),
+          categoriesCollection.find({}).toArray(),
+        ]);
+        const serialized = packages.map((p) => serializePackage(p, categories));
+        return serialized.map((p) => ({
+          id: p.id,
+          title: p.title,
+          description: p.description,
+          pricePerPerson: p.pricePerPerson,
+          minGuests: p.minGuests,
+          maxGuests: p.maxGuests,
+          category: p.categoryId,
+          menu: p.menu.map((item) => ({ name: item.name, category: item.category, description: item.description })),
+          tags: p.tags,
+          location: p.location,
+          rating: p.rating,
+          reviewCount: p.reviewCount,
+        }));
+      } catch (error) {
+        console.error('[chat][package-context] failed:', error);
+        return [];
+      }
+    };
+
+    app.post('/api/chat', optionalAuth, rateLimiter, async (req, res) => {
+      try {
+        if (!ai) {
+          return res.status(503).send({ message: 'AI chat service is not configured. Please contact support.' });
+        }
+
+        const { message } = req.body || {};
+        if (!message || typeof message !== 'string' || !message.trim()) {
+          return res.status(400).send({ message: 'A message is required.' });
+        }
+        if (message.length > 1000) {
+          return res.status(400).send({ message: 'Message is too long. Please keep it under 1000 characters.' });
+        }
+
+        const userId = (req.user && req.user.id) || (req.socket.remoteAddress || 'anonymous');
+        const historyKey = `chat:${userId}`;
+        const history = getChatHistory(historyKey);
+
+        const packageContext = await buildPackageContext();
+
+        const systemPrompt = `You are CaterPro Assistant, a helpful AI catering consultant for CaterPro, a catering marketplace.
+
+You help customers with questions about catering packages, menus, prices per person, guest counts, budgets, bookings and payments.
+
+STRICT RULES:
+- Only recommend packages that exist in the package context below. Never invent or fabricate packages, prices, menu items, availability, or discounts.
+- Never make up a price. If a price is not in the context, say you don't have that information and suggest the customer contact the catering manager directly.
+- Use the real package data (title, pricePerPerson, minGuests, maxGuests, menu items, tags, location, rating) to answer accurately.
+- If a customer asks to book, explain they can book a package through the CaterPro site and that bookings require signing in as a customer.
+- Be concise, friendly, and helpful. Reply in the same language as the customer.
+
+PACKAGE CONTEXT (real data from the database):
+${JSON.stringify(packageContext, null, 2)}
+
+Current conversation history:
+${history.map((m) => `${m.role}: ${m.content}`).join('\n')}`;
+
+        appendChatHistory(historyKey, 'user', message.trim());
+
+        const result = await ai.models.generateContent({
+          model: geminiModel,
+          contents: [{ role: 'user', parts: [{ text: systemPrompt }] }],
+        });
+
+        const aiText = result.text || "I'm sorry, I couldn't generate a response. Please try again.";
+
+        appendChatHistory(historyKey, 'model', aiText);
+
+        return res.send({
+          ok: true,
+          message: aiText,
+          history: getChatHistory(historyKey),
+        });
+      } catch (error) {
+        console.error('[chat][POST] failed:', error);
+        return res.status(500).send({ message: 'AI chat failed. Please try again later.' });
       }
     });
 
