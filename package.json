@@ -6,6 +6,7 @@
     "jose": "^6.3.1",
     "jsonwebtoken": "^9.0.3",
     "mongodb": "^7.10.1",
+    "multer": "^2.5.0",
     "sslcommerz-lts": "^1.2.0"
   },
   "name": "catering-pro-server",

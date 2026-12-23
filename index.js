@@ -7,6 +7,7 @@ dnsPromises.setServers(DNS_SERVERS); // MongoDB SRV lookups use dns/promises // 
 import { MongoClient, ObjectId } from 'mongodb';
 import express from 'express';
 import cors from 'cors';
+import multer from 'multer';
 import dotenv from 'dotenv';
 import jwt from 'jsonwebtoken';
 import { importJWK, jwtVerify } from 'jose';
@@ -919,6 +920,57 @@ async function run() {
       } catch (error) {
         console.error('[packages][POST] failed:', error);
         res.status(500).send({ message: 'Could not create package. Please try again.' });
+      }
+    });
+
+    // Multer handles multipart/form-data file uploads in memory (no disk writes).
+    const upload = multer({
+      storage: multer.memoryStorage(),
+      limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB
+      fileFilter: (req, file, cb) => {
+        const allowed = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+        if (!allowed.includes(file.mimetype)) {
+          return cb(new Error('Only JPEG, PNG, WebP and GIF images are allowed.'));
+        }
+        cb(null, true);
+      },
+    });
+
+    app.post('/api/upload', verifyToken, upload.single('image'), async (req, res) => {
+      try {
+        const file = req.file;
+        if (!file) {
+          return res.status(400).send({ message: 'No image file provided.' });
+        }
+
+        const apiKey = process.env.IMGBB_API_KEY;
+        if (!apiKey) {
+          console.error('[upload] IMGBB_API_KEY is not configured');
+          return res.status(500).send({ message: 'Image upload is not configured.' });
+        }
+
+        const uploadUrl = `https://api.imgbb.com/1/upload?key=${encodeURIComponent(apiKey)}`;
+        const formData = new FormData();
+        formData.append('image', new Blob([file.buffer], { type: file.mimetype }), file.originalname);
+
+        const imgbbRes = await fetch(uploadUrl, {
+          method: 'POST',
+          body: formData,
+        });
+
+        const data = await imgbbRes.json();
+
+        if (!imgbbRes.ok || !data.success) {
+          console.error('[upload] ImgBB failed:', data.error?.message || imgbbRes.status);
+          return res.status(502).send({ message: 'Image upload failed. Please try again.' });
+        }
+
+        const imageUrl = data.data.url;
+        console.log(`[upload] uploaded image for user ${req.user?.id}: ${imageUrl}`);
+        return res.status(200).send({ success: true, url: imageUrl });
+      } catch (error) {
+        console.error('[upload] failed:', error);
+        return res.status(500).send({ message: 'Could not upload image. Please try again.' });
       }
     });
 
