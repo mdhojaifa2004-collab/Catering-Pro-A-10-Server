@@ -10,6 +10,12 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import jwt from 'jsonwebtoken';
 import SSLCommerzPayment from 'sslcommerz-lts';
+import {
+  evaluateFailedOrCancelledPayment,
+  extractGatewayTransactionRecord,
+  resolveBookingPayableAmount,
+  validationMatchesTransaction as gatewayValidationMatchesTransaction,
+} from './payment-security.js';
 
 dotenv.config();
 
@@ -27,15 +33,27 @@ const allowedOrigins = (
   .filter(Boolean);
 console.log('DEBUG CORS allowedOrigins:', allowedOrigins);
 
+const isSslCommerzOrigin = (origin) =>
+  /^https:\/\/([a-z0-9-]+\.)*sslcommerz\.com$/i.test(String(origin || ''));
+
 app.use(cors({
   origin(origin, callback) {
     // Requests without an Origin header (curl, server-to-server) are allowed.
-    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    // SSLCommerz gateway callbacks/IPN come from SSLCommerz origins (or a
+    // "null" origin when the sandbox page posts the browser back), so those
+    // must reach the payment callback routes. The callbacks are verified by
+    // server-side validation, never by CORS alone.
+    if (origin && (origin === 'null' || isSslCommerzOrigin(origin) || allowedOrigins.includes(origin))) {
+      return callback(null, true);
+    }
+    if (!origin) return callback(null, true);
     return callback(new Error(`Origin ${origin} is not allowed by CORS`));
   },
   credentials: true,
 }));
 app.use(express.json()); // JSON বডি পড়ার জন্য
+// SSLCommerz callbacks/IPN arrive as application/x-www-form-urlencoded form posts.
+app.use(express.urlencoded({ extended: false }));
 
 const port = process.env.PORT || 5000;
 
@@ -59,6 +77,16 @@ async function run() {
 
     console.log("Database connected successfully!");
 
+    // Guarantee unique gateway transaction IDs at the database level.
+    try {
+      await transactionsCollection.createIndex(
+        { transactionId: 1 },
+        { unique: true, partialFilterExpression: { transactionId: { $type: 'string' } } }
+      );
+    } catch (indexError) {
+      console.warn('[transactions] unique transactionId index not created:', indexError?.message || indexError);
+    }
+
     // ---------------------------------------------------------
     // Shared helpers (role resolution, lookup & serializers)
     // These keep every endpoint consistent with the frontend types.
@@ -72,7 +100,10 @@ async function run() {
     const normalizeAccountRole = (value) => (ROLE_VALUES.includes(value) ? value : 'customer');
     const normalizeAccountStatus = (value) => (['pending', 'inactive'].includes(value) ? value : 'active');
     const roleDisplayName = (role) => ({ customer: 'Customer', manager: 'Catering Manager', admin: 'Admin' }[role] || role);
-    const normalizePackageStatus = (value) => (PACKAGE_STATUS_VALUES.includes(value) ? value : 'published');
+    const normalizePackageStatus = (value) => {
+      const raw = String(value || '').trim().toLowerCase();
+      return PACKAGE_STATUS_VALUES.includes(raw) ? raw : 'draft';
+    };
     const normalizeBookingStatus = (value) => {
       const raw = String(value || 'pending').trim().toLowerCase().replace(/\s+/g, '_');
       if (raw === 'active') return 'confirmed';
@@ -258,7 +289,7 @@ async function run() {
     const serializeTransaction = (doc, authIdByEmail = new Map()) => {
       const id = doc.transactionId || doc.id || doc._id.toString();
       const customerEmail = String(doc.customerEmail || '').trim();
-      const method = PAYMENT_METHODS.includes(doc.method) ? doc.method : 'Card';
+      const method = PAYMENT_METHODS.includes(doc.method) || doc.method === 'SSLCommerz' ? doc.method : 'Card';
       return {
         id,
         bookingId: doc.bookingId ? String(doc.bookingId) : '',
@@ -667,12 +698,21 @@ async function run() {
     // ---------------------------------------------------------
     // Task 1: Advanced Search, Filter, Sort & Pagination
     // ---------------------------------------------------------
-    app.get('/api/packages', async (req, res) => {
+    app.get('/api/packages', optionalAuth, async (req, res) => {
       const { search, category, minPrice, maxPrice, sort } = req.query;
       const page = Math.max(1, parseInt(req.query.page, 10) || 1);
       const limit = Math.max(1, parseInt(req.query.limit, 10) || 10);
 
-      let query = {};
+      const publishedFilter = { status: { $regex: '^published$', $options: 'i' } };
+      let visibilityFilter = publishedFilter;
+      if (req.user?.role === 'admin') {
+        visibilityFilter = {};
+      } else if (req.user?.role === 'manager') {
+        const ownerId = managerIdForRequest(req, null);
+        visibilityFilter = { $or: [publishedFilter, { managerId: ownerId }] };
+      }
+
+      let query = { ...visibilityFilter };
 
       // ১. সার্চ (নাম দিয়ে)
       if (search) {
@@ -713,7 +753,7 @@ async function run() {
       });
     });
 
-    app.get('/api/packages/:id', async (req, res) => {
+    app.get('/api/packages/:id', optionalAuth, async (req, res) => {
       const id = toObjectId(req.params.id);
       if (!id) return res.status(400).send({ message: 'Invalid package ID' });
       const [pkg, categoryDocs] = await Promise.all([
@@ -721,6 +761,15 @@ async function run() {
         categoriesCollection.find({}).toArray(),
       ]);
       if (!pkg) return res.status(404).send({ message: 'Package not found' });
+
+      const isPublished = normalizePackageStatus(pkg.status) === 'published';
+      const isAdmin = req.user?.role === 'admin';
+      const isOwnerManager =
+        req.user?.role === 'manager' && String(pkg.managerId || '') === managerIdForRequest(req, null);
+      if (!isPublished && !isAdmin && !isOwnerManager) {
+        return res.status(404).send({ message: 'Package not found' });
+      }
+
       res.send(serializePackage(pkg, categoryDocs));
     });
 
@@ -1081,6 +1130,232 @@ async function run() {
       }
     });
 
+    // ---------------------------------------------------------
+    // SSLCommerz configuration & callback helpers
+    // ---------------------------------------------------------
+    const toPublicUrl = (value, fallback) => String(value || fallback).trim().replace(/\/+$/, '');
+
+    const getSslczConfig = () => {
+      const storeId = process.env.SSLCOMMERZ_STORE_ID;
+      const storePass = process.env.SSLCOMMERZ_STORE_PASS || process.env.SSLCOMMERZ_STORE_PASSWORD;
+      const isLive = String(process.env.SSLCOMMERZ_STORE_IS_LIVE || 'false').toLowerCase() === 'true';
+      if (!storeId || !storePass) return null;
+      return { storeId, storePass, isLive };
+    };
+
+    // SSLCommerz posts form fields to success/fail/cancel and IPN; older
+    // integrations also use query strings. Merge both into one payload.
+    const extractCallbackPayload = (req) => ({
+      ...(req.query && typeof req.query === 'object' ? req.query : {}),
+      ...(req.body && typeof req.body === 'object' ? req.body : {}),
+    });
+
+    const isSuccessfulValidationStatus = (status) => {
+      const normalized = String(status || '').trim().toUpperCase();
+      return normalized === 'VALID' || normalized === 'VALIDATED';
+    };
+
+    // The bundled sslcommerz-lts HTTP client (node-fetch 2) has no timeout and
+    // can stall indefinitely on current Node versions, so outbound gateway
+    // calls use native fetch with a hard timeout. The SDK instance still
+    // supplies the configured environment endpoint URLs.
+    const GATEWAY_TIMEOUT_MS = 20000;
+    const createGatewayClient = (config) =>
+      new SSLCommerzPayment(config.storeId, config.storePass, config.isLive);
+
+    const requestGatewayJson = async (url, options) => {
+      let response;
+      try {
+        response = await fetch(url, {
+          ...options,
+          signal: AbortSignal.timeout(GATEWAY_TIMEOUT_MS),
+          headers: { Accept: 'application/json', ...(options?.headers || {}) },
+        });
+      } catch (error) {
+        const wrapped = new Error('Could not reach SSLCommerz.');
+        wrapped.code = 'gateway_unavailable';
+        wrapped.cause = error;
+        throw wrapped;
+      }
+
+      let payload;
+      try {
+        payload = await response.json();
+      } catch (error) {
+        const wrapped = new Error('SSLCommerz returned an unreadable response.');
+        wrapped.code = 'gateway_unavailable';
+        wrapped.cause = error;
+        throw wrapped;
+      }
+
+      if (!response.ok || !payload || typeof payload !== 'object') {
+        const error = new Error('SSLCommerz returned an unsuccessful response.');
+        error.code = 'gateway_unavailable';
+        throw error;
+      }
+      return payload;
+    };
+
+    const initGatewaySession = async (sslcz, config, initData) => {
+      const body = new URLSearchParams();
+      for (const [key, value] of Object.entries(initData)) {
+        body.set(key, String(value ?? ''));
+      }
+      body.set('store_id', config.storeId);
+      body.set('store_passwd', config.storePass);
+      return requestGatewayJson(sslcz.initURL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      });
+    };
+
+    const validateWithGateway = async (valId) => {
+      const config = getSslczConfig();
+      if (!config) {
+        const error = new Error('Payment gateway is not configured on the server.');
+        error.code = 'gateway_not_configured';
+        throw error;
+      }
+      const sslcz = createGatewayClient(config);
+      const query = new URLSearchParams({
+        val_id: valId,
+        store_id: config.storeId,
+        store_passwd: config.storePass,
+        v: '1',
+        format: 'json',
+      });
+      const validation = await requestGatewayJson(`${sslcz.validationURL}${query.toString()}`, {
+        method: 'GET',
+      });
+      if (!validation.status) {
+        const error = new Error('SSLCommerz returned an invalid validation response.');
+        error.code = 'gateway_unavailable';
+        throw error;
+      }
+      return validation;
+    };
+
+    const queryGatewayTransaction = async (tranId) => {
+      const config = getSslczConfig();
+      if (!config) {
+        const error = new Error('Payment gateway is not configured on the server.');
+        error.code = 'gateway_not_configured';
+        throw error;
+      }
+      const sslcz = createGatewayClient(config);
+      const query = new URLSearchParams({
+        tran_id: tranId,
+        store_id: config.storeId,
+        store_passwd: config.storePass,
+        v: '1',
+        format: 'json',
+      });
+      const payload = await requestGatewayJson(`${sslcz.transactionQueryByTransactionIdURL}${query.toString()}`, {
+        method: 'GET',
+      });
+      const record = extractGatewayTransactionRecord(payload, tranId);
+      if (!record) {
+        const error = new Error('SSLCommerz returned no matching transaction.');
+        error.code = 'gateway_unavailable';
+        throw error;
+      }
+      return record;
+    };
+
+    const mapGatewayMethod = (validation, fallback) => {
+      // card_type often includes the issuing bank name (e.g. "VISA-City Bank"),
+      // so detect the actual channel/brand before falling back to the choice
+      // the customer made in the app.
+      const channel = [validation?.card_brand, validation?.card_type, validation?.card_category]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      if (channel.includes('bkash')) return 'bKash';
+      if (channel.includes('nagad')) return 'Nagad';
+      if (/(internet[\s_-]*banking|net[\s_-]*banking|bank[\s_-]*transfer)/.test(channel)) return 'Bank Transfer';
+      if (/(visa|master|amex|american express|card)/.test(channel)) return 'Card';
+      if (PAYMENT_METHODS.includes(fallback)) return fallback;
+      return 'Card';
+    };
+
+    const isPaidPaymentStatus = (value) => normalizePaymentStatus(value) === 'paid';
+
+    // Atomically settles a verified payment. Only one transaction can move a
+    // booking to Paid, and duplicate callbacks/IPNs are handled idempotently.
+    const settleSuccessfulPayment = async ({ txn, bookingId, validation, source }) => {
+      const now = new Date();
+      const bookingUpdate = await bookingsCollection.updateOne(
+        { _id: bookingId, paymentStatus: { $not: { $regex: '^paid$', $options: 'i' } } },
+        { $set: { paymentStatus: 'paid', transactionId: txn.transactionId, updatedAt: now } }
+      );
+
+      if (bookingUpdate.modifiedCount === 0) {
+        const freshBooking = await bookingsCollection.findOne({ _id: bookingId });
+        if (!freshBooking) return { outcome: 'booking_not_found' };
+        if (!isPaidPaymentStatus(freshBooking.paymentStatus)) {
+          return { outcome: 'not_settled' };
+        }
+        if (String(freshBooking.transactionId || '') !== String(txn.transactionId || '')) {
+          // Another payment already settled this booking; never double-count it.
+          await transactionsCollection.updateOne(
+            { _id: txn._id, status: { $ne: 'successful' } },
+            {
+              $set: {
+                status: 'failed',
+                validatedAt: now,
+                validation,
+                note: 'Duplicate payment attempt: booking was already paid by another transaction.',
+              },
+            }
+          );
+          return { outcome: 'duplicate' };
+        }
+      }
+
+      await transactionsCollection.updateOne(
+        { _id: txn._id },
+        {
+          $set: {
+            status: 'successful',
+            method: mapGatewayMethod(validation, txn.method),
+            validatedAt: now,
+            validation,
+            note: `Payment verified via SSLCommerz (${source}).`,
+          },
+        }
+      );
+      return { outcome: 'success' };
+    };
+
+    const markAttemptFailed = async ({ txn, bookingId, updates }) => {
+      const now = new Date();
+      const transactionUpdate = await transactionsCollection.updateOne(
+        { _id: txn._id, status: { $not: { $regex: '^successful$', $options: 'i' } } },
+        { $set: { status: 'failed', ...updates } }
+      );
+      if (transactionUpdate.matchedCount === 0) {
+        return { outcome: 'already_successful' };
+      }
+      if (bookingId) {
+        const otherPendingAttempts = await transactionsCollection.countDocuments({
+          bookingId: bookingId.toString(),
+          status: 'pending',
+          transactionId: { $ne: txn.transactionId },
+        });
+        if (otherPendingAttempts === 0) {
+          await bookingsCollection.updateOne(
+            {
+              _id: bookingId,
+              paymentStatus: { $not: { $regex: '^(paid|failed)$', $options: 'i' } },
+            },
+            { $set: { paymentStatus: 'failed', updatedAt: now } }
+          );
+        }
+      }
+      return { outcome: 'failed' };
+    };
+
     // Customer pays for a completed event via SSLCommerz payment gateway.
     app.post('/api/bookings/:id/pay', verifyToken, verifyRole(['customer']), async (req, res) => {
       try {
@@ -1098,10 +1373,24 @@ async function run() {
           return res.status(400).send({ message: 'This booking has already been paid.' });
         }
 
-        const amount = Number(booking.totalAmount) || 0;
-        if (!amount || amount <= 0) {
-          return res.status(400).send({ message: 'Invalid booking amount.' });
+        const config = getSslczConfig();
+        if (!config) {
+          return res.status(500).send({ message: 'Payment gateway is not configured on the server.' });
         }
+
+        const pkg = toObjectId(booking.packageId)
+          ? await packagesCollection.findOne({ _id: toObjectId(booking.packageId) })
+          : null;
+
+        // The booking snapshot is immutable. Never charge the package's current
+        // price, and reject bookings whose stored total is inconsistent.
+        const payable = resolveBookingPayableAmount(booking);
+        if (!payable.ok) {
+          return res.status(400).send({
+            message: 'Booking amount is invalid or inconsistent. Please contact support.',
+          });
+        }
+        const amount = payable.amount;
 
         // Duplicate payment protection
         const existingSuccess = await transactionsCollection.findOne({
@@ -1111,6 +1400,11 @@ async function run() {
         if (existingSuccess) {
           return res.status(400).send({ message: 'A successful payment already exists for this booking.' });
         }
+
+        // The selected method is only a display preference; SSLCommerz renders
+        // its own gateway choices and the final method is confirmed on validation.
+        const requestedMethod = typeof req.body?.method === 'string' ? req.body.method.trim() : '';
+        const method = PAYMENT_METHODS.includes(requestedMethod) ? requestedMethod : 'Card';
 
         // Unique transaction ID
         let txnId = '';
@@ -1124,20 +1418,8 @@ async function run() {
         }
         if (!txnId) txnId = `CP-TXN-${Date.now()}`;
 
-        const pkg = toObjectId(booking.packageId)
-          ? await packagesCollection.findOne({ _id: toObjectId(booking.packageId) })
-          : null;
-
-        const storeId = process.env.SSLCOMMERZ_STORE_ID;
-        const storePass = process.env.SSLCOMMERZ_STORE_PASS;
-        const isLive = String(process.env.SSLCOMMERZ_STORE_IS_LIVE || 'false').toLowerCase() === 'true';
-
-        if (!storeId || !storePass) {
-          return res.status(500).send({ message: 'Payment gateway is not configured on the server.' });
-        }
-
-        const sslcz = new SSLCommerzPayment(storeId, storePass, isLive);
-        const baseUrl = process.env.BACKEND_URL || 'http://localhost:5000';
+        const sslcz = createGatewayClient(config);
+        const baseUrl = toPublicUrl(process.env.BACKEND_URL, 'http://localhost:5000');
         const initData = {
           total_amount: amount,
           currency: 'BDT',
@@ -1150,6 +1432,8 @@ async function run() {
           product_name: pkg?.title || pkg?.name || booking.packageName || 'Catering package',
           product_category: 'Catering',
           product_profile: 'general',
+          value_a: bookingId.toString(),
+          value_b: txnId,
           cus_name: booking.customerName || req.user.name || 'Customer',
           cus_email: booking.customerEmail || req.user.email,
           cus_add1: booking.address || 'Dhaka',
@@ -1169,11 +1453,20 @@ async function run() {
           ship_country: 'Bangladesh',
         };
 
-        const apiResponse = await sslcz.init(initData);
+        let apiResponse;
+        try {
+          apiResponse = await initGatewaySession(sslcz, config, initData);
+        } catch (initError) {
+          console.error('[bookings][pay] SSLCommerz request failed:', initError?.message || initError);
+          return res.status(502).send({ message: 'Could not reach the payment gateway. Please try again.' });
+        }
         const gatewayUrl = apiResponse && apiResponse.GatewayPageURL;
         if (!gatewayUrl) {
-          console.error('[bookings][pay] SSLCommerz init failed:', apiResponse);
-          return res.status(500).send({ message: 'Could not initialize payment gateway.' });
+          console.error('[bookings][pay] SSLCommerz init failed:', {
+            status: apiResponse?.status,
+            failedreason: apiResponse?.failedreason,
+          });
+          return res.status(502).send({ message: 'Could not initialize payment gateway.' });
         }
 
         const now = new Date();
@@ -1185,16 +1478,30 @@ async function run() {
           managerId: booking.managerId ? String(booking.managerId) : '',
           packageName: pkg?.title || pkg?.name || booking.packageName || 'Catering package',
           amount,
-          method: 'SSLCommerz',
+          method,
           date: now,
           status: 'pending',
           gatewaySessionId: apiResponse.sessionkey || '',
           note: 'Payment initiated via SSLCommerz gateway.',
           createdAt: now,
         };
-        await transactionsCollection.insertOne(transactionDoc);
 
-        const transaction = serializeTransaction({ ...transactionDoc, _id: txnId }, {});
+        // Keep only one active pending attempt per booking; older abandoned
+        // attempts are superseded once the new gateway session is ready.
+        await transactionsCollection.updateMany(
+          { bookingId: bookingId.toString(), status: 'pending', transactionId: { $ne: txnId } },
+          { $set: { status: 'failed', note: 'Superseded by a newer payment attempt.', supersededAt: now } }
+        );
+        await transactionsCollection.insertOne(transactionDoc);
+        await bookingsCollection.updateOne(
+          { _id: bookingId, paymentStatus: { $not: { $regex: '^paid$', $options: 'i' } } },
+          { $set: { paymentStatus: 'pending', updatedAt: now } }
+        );
+
+        const transaction = serializeTransaction(
+          { ...transactionDoc, _id: txnId },
+          new Map([[String(req.user.email || '').toLowerCase(), String(req.user.id)]])
+        );
         return res.send({
           success: true,
           message: 'Payment initialized. Redirecting to SSLCommerz gateway.',
@@ -1211,125 +1518,183 @@ async function run() {
     // ---------------------------------------------------------
     // SSLCommerz payment callbacks
     // ---------------------------------------------------------
-    const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
+    const frontendUrl = toPublicUrl(process.env.FRONTEND_URL, 'http://localhost:3000');
+    const redirectToFrontend = (res, path) => res.redirect(303, `${frontendUrl}${path}`);
+    const buildSuccessPath = (bookingId, tranId) =>
+      `/payment/success?bookingId=${encodeURIComponent(bookingId.toString())}&tran_id=${encodeURIComponent(tranId)}`;
 
-    app.get('/api/payment/success', async (req, res) => {
+    const handlePaymentSuccess = async (req, res) => {
       try {
-        const { val_id, tran_id } = req.query;
-        if (!val_id || !tran_id) {
-          return res.redirect(`${frontendUrl}/payment/cancel?error=missing_validation`);
+        const payload = extractCallbackPayload(req);
+        const valId = String(payload.val_id || '').trim();
+        const tranId = String(payload.tran_id || '').trim();
+        if (!valId || !tranId) {
+          return redirectToFrontend(res, '/payment/cancel?error=missing_validation');
         }
 
-        const storeId = process.env.SSLCOMMERZ_STORE_ID;
-        const storePass = process.env.SSLCOMMERZ_STORE_PASS;
-        const isLive = String(process.env.SSLCOMMERZ_STORE_IS_LIVE || 'false').toLowerCase() === 'true';
-        const sslcz = new SSLCommerzPayment(storeId, storePass, isLive);
-        const validation = await sslcz.validate({ val_id });
-
-        const txn = await transactionsCollection.findOne({ transactionId: tran_id });
+        const txn = await transactionsCollection.findOne({ transactionId: tranId });
         if (!txn) {
-          return res.redirect(`${frontendUrl}/payment/cancel?error=transaction_not_found`);
+          return redirectToFrontend(res, '/payment/cancel?error=transaction_not_found');
         }
 
         const bookingId = toObjectId(txn.bookingId);
         const booking = bookingId ? await bookingsCollection.findOne({ _id: bookingId }) : null;
-        if (!booking) {
-          return res.redirect(`${frontendUrl}/payment/cancel?error=booking_not_found`);
+        if (!bookingId || !booking) {
+          return redirectToFrontend(res, '/payment/cancel?error=booking_not_found');
         }
 
-        const isSuccessful = validation.status === 'VALID' || validation.status === 'valid';
-        const amountMatches = Number(validation.amount || 0) === Number(txn.amount || 0);
+        // Idempotent: this exact transaction already settled the booking.
+        if (isPaidPaymentStatus(booking.paymentStatus) && String(booking.transactionId || '') === tranId) {
+          if (txn.status !== 'successful') {
+            await transactionsCollection.updateOne(
+              { transactionId: tranId },
+              { $set: { status: 'successful', note: 'Payment confirmed via SSLCommerz success callback.' } }
+            );
+          }
+          return redirectToFrontend(res, buildSuccessPath(bookingId, tranId));
+        }
+
+        let validation;
+        try {
+          validation = await validateWithGateway(valId);
+        } catch (validationError) {
+          // Do not mark the payment failed when the validator itself is unreachable.
+          console.error('[payment][success] validation unavailable:', validationError?.message || validationError);
+          return redirectToFrontend(res, '/payment/cancel?error=validation_unavailable');
+        }
+
         const now = new Date();
-
-        if (isSuccessful && amountMatches) {
-          await transactionsCollection.updateOne(
-            { transactionId: tran_id },
-            { $set: { status: 'successful', validatedAt: now, validation } }
-          );
-          await bookingsCollection.updateOne(
-            { _id: bookingId },
-            { $set: { paymentStatus: 'paid', transactionId: tran_id, updatedAt: now } }
-          );
-          return res.redirect(`${frontendUrl}/payment/success?bookingId=${bookingId}&tran_id=${tran_id}`);
+        const payable = resolveBookingPayableAmount(booking);
+        const transactionMatchesBooking =
+          payable.ok &&
+          Number.isFinite(Number(txn.amount)) &&
+          Math.abs(Number(txn.amount) - payable.amount) <= 0.01;
+        const valid =
+          transactionMatchesBooking &&
+          isSuccessfulValidationStatus(validation.status) &&
+          gatewayValidationMatchesTransaction(validation, txn, bookingId.toString());
+        if (valid) {
+          const result = await settleSuccessfulPayment({ txn, bookingId, validation, source: 'success callback' });
+          if (result.outcome === 'success') {
+            return redirectToFrontend(res, buildSuccessPath(bookingId, tranId));
+          }
+          if (result.outcome === 'duplicate') {
+            return redirectToFrontend(res, '/payment/cancel?error=duplicate_transaction');
+          }
+          return redirectToFrontend(res, '/payment/cancel?error=validation_failed');
         }
 
-        await transactionsCollection.updateOne(
-          { transactionId: tran_id },
-          { $set: { status: 'failed', validatedAt: now, validation } }
-        );
-        await bookingsCollection.updateOne(
-          { _id: bookingId },
-          { $set: { paymentStatus: 'failed', updatedAt: now } }
-        );
-        return res.redirect(`${frontendUrl}/payment/cancel?error=validation_failed`);
+        await markAttemptFailed({
+          txn,
+          bookingId,
+          updates: { validatedAt: now, validation, note: 'Payment validation failed with SSLCommerz.' },
+        });
+        return redirectToFrontend(res, '/payment/cancel?error=validation_failed');
       } catch (error) {
         console.error('[payment][success] failed:', error);
-        return res.redirect(`${frontendUrl}/payment/cancel?error=server_error`);
+        return redirectToFrontend(res, '/payment/cancel?error=server_error');
       }
-    });
+    };
 
-    app.get('/api/payment/fail', async (req, res) => {
+    const handlePaymentFailure = (kind) => async (req, res) => {
+      const redirectError = kind === 'cancel' ? 'payment_cancelled' : 'payment_failed';
       try {
-        const { tran_id, val_id } = req.query;
-        if (tran_id) {
-          const now = new Date();
-          await transactionsCollection.updateOne(
-            { transactionId: tran_id },
-            { $set: { status: 'failed', failedAt: now, val_id } }
-          );
-          const txn = await transactionsCollection.findOne({ transactionId: tran_id });
-          if (txn) {
-            const bookingId = toObjectId(txn.bookingId);
-            if (bookingId) {
-              await bookingsCollection.updateOne({ _id: bookingId }, { $set: { paymentStatus: 'failed', updatedAt: now } });
-            }
-          }
+        const payload = extractCallbackPayload(req);
+        const tranId = String(payload.tran_id || '').trim();
+        if (!tranId) {
+          return redirectToFrontend(res, `/payment/cancel?error=${redirectError}`);
         }
-        return res.redirect(`${frontendUrl}/payment/cancel?error=payment_failed`);
-      } catch (error) {
-        console.error('[payment][fail] failed:', error);
-        return res.redirect(`${frontendUrl}/payment/cancel?error=server_error`);
-      }
-    });
 
-    app.get('/api/payment/cancel', async (req, res) => {
-      try {
-        const { tran_id } = req.query;
-        if (tran_id) {
-          const now = new Date();
-          await transactionsCollection.updateOne(
-            { transactionId: tran_id },
-            { $set: { status: 'failed', cancelledAt: now } }
-          );
-          const txn = await transactionsCollection.findOne({ transactionId: tran_id });
-          if (txn) {
-            const bookingId = toObjectId(txn.bookingId);
-            if (bookingId) {
-              await bookingsCollection.updateOne({ _id: bookingId }, { $set: { paymentStatus: 'failed', updatedAt: now } });
-            }
-          }
+        const txn = await transactionsCollection.findOne({ transactionId: tranId });
+        if (!txn) {
+          return redirectToFrontend(res, `/payment/cancel?error=${redirectError}`);
         }
-        return res.redirect(`${frontendUrl}/payment/cancel?error=payment_cancelled`);
+
+        const bookingId = toObjectId(txn.bookingId);
+        const booking = bookingId ? await bookingsCollection.findOne({ _id: bookingId }) : null;
+        if (!bookingId || !booking) {
+          return redirectToFrontend(res, `/payment/cancel?error=${redirectError}`);
+        }
+
+        // Never downgrade a settled payment, and treat duplicate fail/cancel
+        // callbacks as idempotent no-ops.
+        if (
+          isPaidPaymentStatus(booking.paymentStatus) ||
+          normalizeTransactionStatus(txn.status) !== 'pending'
+        ) {
+          return redirectToFrontend(res, `/payment/cancel?error=${redirectError}`);
+        }
+
+        const config = getSslczConfig();
+        if (!config) {
+          return redirectToFrontend(res, '/payment/cancel?error=validation_unavailable');
+        }
+
+        let gatewayRecord;
+        try {
+          gatewayRecord = await queryGatewayTransaction(txn.transactionId);
+        } catch (validationError) {
+          // If the gateway cannot be queried, leave payment state unchanged.
+          console.error(`[payment][${kind}] verification unavailable:`, validationError?.message || validationError);
+          return redirectToFrontend(res, '/payment/cancel?error=validation_unavailable');
+        }
+
+        const verification = evaluateFailedOrCancelledPayment({
+          kind,
+          txn,
+          booking,
+          bookingId: bookingId.toString(),
+          gatewayRecord,
+          storeId: config.storeId,
+        });
+
+        if (!verification.verified) {
+          console.warn(`[payment][${kind}] ignored unverified callback: ${verification.reason}`);
+          return redirectToFrontend(res, '/payment/cancel?error=validation_failed');
+        }
+
+        const now = new Date();
+        await markAttemptFailed({
+          txn,
+          bookingId,
+          updates: {
+            ...(kind === 'cancel' ? { cancelledAt: now } : { failedAt: now }),
+            validatedAt: now,
+            validation: gatewayRecord,
+            gatewayStatus: verification.gatewayStatus,
+            note: kind === 'cancel'
+              ? 'Payment cancelled and verified via SSLCommerz transaction query.'
+              : 'Payment failed and verified via SSLCommerz transaction query.',
+          },
+        });
+
+        return redirectToFrontend(res, `/payment/cancel?error=${redirectError}`);
       } catch (error) {
-        console.error('[payment][cancel] failed:', error);
-        return res.redirect(`${frontendUrl}/payment/cancel?error=server_error`);
+        console.error(`[payment][${kind}] failed:`, error);
+        return redirectToFrontend(res, '/payment/cancel?error=server_error');
       }
-    });
+    };
+
+    const handlePaymentFail = handlePaymentFailure('fail');
+    const handlePaymentCancel = handlePaymentFailure('cancel');
+
+    app.get('/api/payment/success', handlePaymentSuccess);
+    app.post('/api/payment/success', handlePaymentSuccess);
+    app.get('/api/payment/fail', handlePaymentFail);
+    app.post('/api/payment/fail', handlePaymentFail);
+    app.get('/api/payment/cancel', handlePaymentCancel);
+    app.post('/api/payment/cancel', handlePaymentCancel);
 
     app.post('/api/payment/ipn', async (req, res) => {
       try {
-        const { val_id, tran_id, status, amount } = req.body || {};
-        if (!val_id || !tran_id) {
+        const payload = extractCallbackPayload(req);
+        const valId = String(payload.val_id || '').trim();
+        const tranId = String(payload.tran_id || '').trim();
+        if (!valId || !tranId) {
           return res.status(400).send({ message: 'Missing IPN fields' });
         }
 
-        const storeId = process.env.SSLCOMMERZ_STORE_ID;
-        const storePass = process.env.SSLCOMMERZ_STORE_PASS;
-        const isLive = String(process.env.SSLCOMMERZ_STORE_IS_LIVE || 'false').toLowerCase() === 'true';
-        const sslcz = new SSLCommerzPayment(storeId, storePass, isLive);
-        const validation = await sslcz.validate({ val_id });
-
-        const txn = await transactionsCollection.findOne({ transactionId: tran_id });
+        const txn = await transactionsCollection.findOne({ transactionId: tranId });
         if (!txn) {
           return res.status(404).send({ message: 'Transaction not found' });
         }
@@ -1340,33 +1705,49 @@ async function run() {
           return res.status(404).send({ message: 'Booking not found' });
         }
 
-        const now = new Date();
-        const isSuccessful = validation.status === 'VALID' || validation.status === 'valid';
-        const amountMatches = Number(validation.amount || 0) === Number(txn.amount || 0);
+        // Idempotent replay of an already-settled payment.
+        if (
+          txn.status === 'successful' &&
+          isPaidPaymentStatus(booking.paymentStatus) &&
+          String(booking.transactionId || '') === tranId
+        ) {
+          return res.status(200).send('OK');
+        }
 
-        if (isSuccessful && amountMatches && txn.status !== 'successful') {
-          await transactionsCollection.updateOne(
-            { transactionId: tran_id },
-            { $set: { status: 'successful', validatedAt: now, validation } }
-          );
-          await bookingsCollection.updateOne(
-            { _id: bookingId },
-            { $set: { paymentStatus: 'paid', transactionId: tran_id, updatedAt: now } }
-          );
-          return res.send({ status: 'success' });
+        let validation;
+        try {
+          validation = await validateWithGateway(valId);
+        } catch (validationError) {
+          console.error('[payment][ipn] validation unavailable:', validationError?.message || validationError);
+          return res.status(502).send({ message: 'Could not verify payment with SSLCommerz' });
+        }
+
+        const now = new Date();
+        const payable = resolveBookingPayableAmount(booking);
+        const transactionMatchesBooking =
+          payable.ok &&
+          Number.isFinite(Number(txn.amount)) &&
+          Math.abs(Number(txn.amount) - payable.amount) <= 0.01;
+        const valid =
+          transactionMatchesBooking &&
+          isSuccessfulValidationStatus(validation.status) &&
+          gatewayValidationMatchesTransaction(validation, txn, bookingId.toString());
+        if (valid) {
+          const result = await settleSuccessfulPayment({ txn, bookingId, validation, source: 'IPN' });
+          if (result.outcome === 'success' || result.outcome === 'duplicate') {
+            return res.status(200).send('OK');
+          }
+          return res.status(409).send({ message: 'Booking could not be settled' });
         }
 
         if (txn.status !== 'successful') {
-          await transactionsCollection.updateOne(
-            { transactionId: tran_id },
-            { $set: { status: 'failed', validatedAt: now, validation } }
-          );
-          await bookingsCollection.updateOne(
-            { _id: bookingId },
-            { $set: { paymentStatus: 'failed', updatedAt: now } }
-          );
+          await markAttemptFailed({
+            txn,
+            bookingId,
+            updates: { validatedAt: now, validation, note: 'IPN validation failed with SSLCommerz.' },
+          });
         }
-        return res.send({ status: 'processed' });
+        return res.status(200).send('OK');
       } catch (error) {
         console.error('[payment][ipn] failed:', error);
         res.status(500).send({ message: 'IPN processing failed' });
