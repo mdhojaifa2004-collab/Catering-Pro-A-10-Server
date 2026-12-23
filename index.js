@@ -9,6 +9,7 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import jwt from 'jsonwebtoken';
+import { importJWK, jwtVerify } from 'jose';
 import SSLCommerzPayment from 'sslcommerz-lts';
 import {
   evaluateFailedOrCancelledPayment,
@@ -74,8 +75,65 @@ async function run() {
     const authUsersCollection = db.collection("user");
     const categoriesCollection = db.collection("categories");
     const transactionsCollection = db.collection("transactions");
+    const jwksCollection = db.collection("jwks");
 
     console.log("Database connected successfully!");
+
+    // ---------------------------------------------------------
+    // Better Auth JWT Verification using JWKS
+    // ---------------------------------------------------------
+    const ALG_BY_CURVE = {
+      Ed25519: "EdDSA",
+      "P-256": "ES256",
+      "P-521": "ES512"
+    };
+    const RSA_ALGS = ["RS256", "PS256"];
+
+    function getKeyAlg(key) {
+      if (key.alg) return key.alg;
+      const jwk = JSON.parse(key.publicKey);
+      if (jwk.kty === "RSA") {
+        return "RS256";
+      }
+      return (jwk.crv ? ALG_BY_CURVE[jwk.crv] : "EdDSA");
+    }
+
+    /**
+     * Verifies a Better Auth JWT token using the JWKS public keys from the database.
+     */
+    const verifyBetterAuthJWT = async (token) => {
+      try {
+        const parts = token.split('.');
+        if (parts.length !== 3) return null;
+
+        // Base64Url decode the header to find the kid
+        const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString());
+        const kid = header.kid;
+        if (!kid) return null;
+
+        const key = await jwksCollection.findOne({ _id: kid });
+        if (!key) return null;
+
+        const publicKey = JSON.parse(key.publicKey);
+        const alg = getKeyAlg(key);
+        const cryptoKey = await importJWK(publicKey, alg);
+
+        // Better Auth uses the baseURL as default issuer and audience
+        const baseURL = process.env.FRONTEND_URL || 'http://localhost:3000';
+
+        const { payload } = await jwtVerify(token, cryptoKey, {
+          issuer: baseURL,
+          audience: baseURL,
+          algorithms: [alg]
+        });
+
+        if (!payload.sub) return null;
+        return payload;
+      } catch (error) {
+        console.error('Better Auth JWT verification failed:', error.message);
+        return null;
+      }
+    };
 
     // Guarantee unique gateway transaction IDs at the database level.
     try {
@@ -510,7 +568,39 @@ async function run() {
         };
       }
 
-      // 2) Legacy JWT compatibility for existing scripts/tools.
+      // 2) Verify Better Auth JWT via JWKS.
+      if (token.split('.').length === 3) {
+        const payload = await verifyBetterAuthJWT(token);
+        if (payload) {
+          const authUser = await authUsersCollection.findOne({ _id: toObjectId(payload.sub) });
+          if (authUser) {
+            const appUser = await findAppUserByEmail(authUser.email);
+            const role = resolveRoleForAccount(authUser, appUser);
+            const status = resolveStatusForAccount(authUser, appUser);
+            if (status !== 'active') {
+              return { error: { status: 403, message: 'Account is pending approval or deactivated' } };
+            }
+            return {
+              session: null,
+              user: {
+                id: authUser._id.toString(),
+                email: authUser.email,
+                name: authUser.name,
+                role,
+                status,
+                authRole: authUser.role || null,
+                appRole: appUser?.role || null,
+                appUserId: appUser?._id?.toString() || null,
+                businessName: authUser.businessName || appUser?.businessName || '',
+                phone: authUser.phone || appUser?.phone || '',
+                image: authUser.image || appUser?.image || '',
+              },
+            };
+          }
+        }
+      }
+
+      // 3) Legacy JWT compatibility for existing scripts/tools (Shared Secret).
       try {
         const decoded = jwt.verify(token, process.env.BETTER_AUTH_SECRET);
         const appUser = await findAppUserByEmail(decoded.email);
