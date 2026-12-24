@@ -142,3 +142,30 @@ ApiError: {"error":{"code":404,"message":"This model models/gemini-2.5-flash is 
     at async Models.generateContent (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27025:24)
     at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/index.js:3979:24
 
+[2026-12-24T08:35:30.017Z] [chat][POST] failed:
+ApiError: {"error":{"code":404,"message":"This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).","status":"NOT_FOUND"}}
+    at throwErrorIfNotOK (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25439:30)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25104:13
+    at async Models.generateContentWithContinuation (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27361:30)
+    at async Models.generateContent (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27025:24)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/index.js:3979:24
+
+[2026-12-24T08:35:30.954Z] [chat][POST] failed:
+ApiError: {"error":{"code":404,"message":"This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).","status":"NOT_FOUND"}}
+    at throwErrorIfNotOK (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25439:30)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25104:13
+    at async Models.generateContentWithContinuation (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27361:30)
+    at async Models.generateContent (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27025:24)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/index.js:3979:24
+
+[2026-12-24T08:35:31.733Z] [chat][POST] failed:
+ApiError: {"error":{"code":404,"message":"This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features and improvements. We recommend you to use the Interactions API (https://aistudio.google.com/docs/get-started).","status":"NOT_FOUND"}}
+    at throwErrorIfNotOK (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25439:30)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25104:13
+    at async Models.generateContentWithContinuation (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27361:30)
+    at async Models.generateContent (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27025:24)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/index.js:3979:24
+
