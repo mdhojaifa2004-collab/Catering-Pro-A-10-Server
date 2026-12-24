@@ -3844,6 +3844,16 @@ ${JSON.stringify(context)}`;
       ...(/gemini-3/i.test(geminiModel) ? { thinkingConfig: { thinkingLevel: 'LOW' } } : {}),
     };
 
+    // Gemini occasionally returns a transient 503 (high demand) before any
+    // text is produced. One quick retry avoids showing that as a chat failure.
+    const isTransientChatError = (error) => {
+      const code = error?.status ?? error?.code ?? error?.error?.code;
+      const status = error?.error?.status;
+      if (code === 503 || code === 'UNAVAILABLE' || status === 'UNAVAILABLE') return true;
+      return /"code"\s*:\s*503|UNAVAILABLE/.test(String(error?.message || ''));
+    };
+    const waitChatRetry = () => new Promise((resolve) => setTimeout(resolve, 350));
+
     const logChatError = (label, error) => {
       const errText = error instanceof Error ? error.stack || error.message : String(error);
       try {
@@ -3945,13 +3955,28 @@ ${JSON.stringify(context)}`;
 
           let fullText = '';
           try {
-            const stream = await ai.models.generateContentStream(generationRequest);
-            for await (const chunk of stream) {
-              if (!canWrite()) break;
-              const chunkText = chunk.text || '';
-              if (!chunkText) continue;
-              fullText += chunkText;
-              sendEvent({ type: 'chunk', text: chunkText });
+            let streamFinished = false;
+            for (let attempt = 0; attempt < 2 && !streamFinished; attempt += 1) {
+              try {
+                const stream = await ai.models.generateContentStream(generationRequest);
+                for await (const chunk of stream) {
+                  if (!canWrite()) {
+                    streamFinished = true;
+                    break;
+                  }
+                  const chunkText = chunk.text || '';
+                  if (!chunkText) continue;
+                  fullText += chunkText;
+                  sendEvent({ type: 'chunk', text: chunkText });
+                }
+                streamFinished = true;
+              } catch (streamError) {
+                const canRetry =
+                  attempt === 0 && fullText.length === 0 && isTransientChatError(streamError);
+                if (!canRetry) throw streamError;
+                console.warn('[chat][POST][stream] transient Gemini error, retrying once');
+                await waitChatRetry();
+              }
             }
             if (!canWrite()) return;
             const aiText = fullText.trim() || "I'm sorry, I couldn't generate a response. Please try again.";
@@ -3976,8 +4001,21 @@ ${JSON.stringify(context)}`;
           }
         }
 
-        const result = await ai.models.generateContent(generationRequest);
-        const aiText = (result.text || '').trim() || "I'm sorry, I couldn't generate a response. Please try again.";
+        let result = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            result = await ai.models.generateContent(generationRequest);
+            break;
+          } catch (error) {
+            if (attempt === 0 && isTransientChatError(error)) {
+              console.warn('[chat][POST] transient Gemini error, retrying once');
+              await waitChatRetry();
+              continue;
+            }
+            throw error;
+          }
+        }
+        const aiText = (result?.text || '').trim() || "I'm sorry, I couldn't generate a response. Please try again.";
 
         appendChatHistory(historyKey, 'user', trimmedMessage);
         appendChatHistory(historyKey, 'model', aiText);
