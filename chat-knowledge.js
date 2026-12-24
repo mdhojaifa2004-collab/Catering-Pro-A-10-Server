@@ -315,10 +315,83 @@ export const CATERPRO_KNOWLEDGE = {
 };
 
 /**
- * Compact, human-readable knowledge text used in the Gemini system prompt.
- * Kept deterministic so it can be cached or reused across requests.
+ * Full knowledge text (all roles). Kept for completeness and tooling.
  */
 export const CATERPRO_KNOWLEDGE_TEXT = [
   'CATERPRO PROJECT KNOWLEDGE BASE (stable product facts; live packages, prices, availability, users, bookings and payments come only from the LIVE CONTEXT DATA JSON provided separately):',
   JSON.stringify(CATERPRO_KNOWLEDGE),
 ].join('\n');
+
+/**
+ * Role-focused knowledge slices. Each role's assistant prompt only receives
+ * the facts that role is allowed to use, which keeps prompts small and avoids
+ * sending unnecessary internal guidance to guests/customers. Strings are built
+ * once at startup so every request reuses identical, cache-friendly text.
+ */
+const K = CATERPRO_KNOWLEDGE;
+
+const ROLE_KNOWLEDGE_OBJECT = {
+  guest: {
+    project: K.project,
+    publicPages: K.features.publicPages,
+    assistant: K.features.assistant,
+    guestRole: K.roles.guest,
+    registration: K.registration,
+    bookingWorkflow: K.bookingWorkflow,
+    packageRules: K.packageRules,
+    eventStatusRules: K.eventStatusRules,
+    paymentWorkflow: K.paymentWorkflow,
+    faqs: K.faqs,
+    policies: K.policies,
+    support: K.support,
+  },
+  customer: {
+    project: K.project,
+    features: K.features,
+    customerRole: K.roles.customer,
+    customerRegistration: K.registration.customer,
+    bookingWorkflow: K.bookingWorkflow,
+    packageRules: K.packageRules,
+    eventStatusRules: K.eventStatusRules,
+    paymentWorkflow: K.paymentWorkflow,
+    customerGuide: K.guides.customer,
+    faqs: K.faqs,
+    policies: K.policies,
+    support: K.support,
+  },
+  manager: {
+    project: K.project,
+    managerRole: K.roles.manager,
+    managerRegistration: K.registration.manager,
+    packageRules: K.packageRules,
+    eventStatusRules: K.eventStatusRules,
+    paymentWorkflow: K.paymentWorkflow,
+    managerGuide: K.guides.manager,
+    faqs: K.faqs,
+    policies: K.policies,
+    support: K.support,
+  },
+  admin: {
+    project: K.project,
+    features: K.features,
+    adminRole: K.roles.admin,
+    managerRegistration: K.registration.manager,
+    bookingWorkflow: K.bookingWorkflow,
+    packageRules: K.packageRules,
+    eventStatusRules: K.eventStatusRules,
+    paymentWorkflow: K.paymentWorkflow,
+    adminGuide: K.guides.admin,
+    customerGuide: K.guides.customer,
+    managerGuide: K.guides.manager,
+    faqs: K.faqs,
+    policies: K.policies,
+    support: K.support,
+  },
+};
+
+export const CATERPRO_ROLE_KNOWLEDGE = Object.fromEntries(
+  Object.entries(ROLE_KNOWLEDGE_OBJECT).map(([role, data]) => [
+    role,
+    `CATERPRO PROJECT KNOWLEDGE BASE for the ${role.toUpperCase()} assistant (stable product facts; live packages, prices, availability, users, bookings and payments come ONLY from the LIVE CONTEXT DATA JSON):\n${JSON.stringify(data)}`,
+  ])
+);
