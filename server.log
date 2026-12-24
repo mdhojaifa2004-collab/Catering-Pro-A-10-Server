@@ -1,0 +1,17 @@
+◇ injected env (13) from .env
+DEBUG CORS allowedOrigins: [
+  'http://localhost:3003',
+  'http://127.0.0.1:3003',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000'
+]
+Database connected successfully!
+Google AI client initialized successfully.
+Server is running on port 5000
+[chat][POST] failed: ApiError: {"error":{"code":404,"message":"models/gemini-pro is not found for API version v1, or is not supported for generateContent. Call ModelService.ListModels to see the list of available models and their supported methods.","status":"NOT_FOUND"}}
+    at throwErrorIfNotOK (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25439:30)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25104:13
+    at async Models.generateContentWithContinuation (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27361:30)
+    at async Models.generateContent (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27025:24)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/index.js:3217:24

@@ -1,5 +1,6 @@
 import dns from 'node:dns';
 import dnsPromises from 'node:dns/promises';
+import fs from 'node:fs';
 const DNS_SERVERS = ['8.8.8.8', '8.8.4.4'];
 dns.setServers(DNS_SERVERS);
 dnsPromises.setServers(DNS_SERVERS); // MongoDB SRV lookups use dns/promises // DNS ইস্যু হ্যান্ডেল করার জন্য
@@ -258,6 +259,96 @@ async function run() {
       if (['pending', 'inactive'].includes(authStatus)) return authStatus;
       if (['pending', 'inactive'].includes(appStatus)) return appStatus;
       return 'active';
+    };
+
+    // ---------------------------------------------------------
+    // Profile validation helpers (server-side, allowlist only)
+    // ---------------------------------------------------------
+    const PROFILE_NAME_MAX = 80;
+    const PROFILE_ADDRESS_MAX = 300;
+    const PROFILE_PHONE_PATTERN = /^[0-9+\-\s()]{6,20}$/;
+    const PROFILE_PROTECTED_FIELDS = [
+      'role',
+      'status',
+      'accountStatus',
+      'permissions',
+      'permission',
+      'email',
+      'id',
+      '_id',
+      'userId',
+      'authRole',
+      'appRole',
+      'password',
+      'emailVerified',
+      'createdAt',
+      'managerId',
+      'banned',
+      'verified',
+    ];
+
+    const readProfilePatch = (body) => {
+      if (body === undefined || body === null) return { ok: true, patch: {} };
+      if (typeof body !== 'object' || Array.isArray(body)) {
+        return { ok: false, message: 'Invalid profile payload.' };
+      }
+      return { ok: true, patch: body };
+    };
+
+    const findProtectedProfileFields = (patch) =>
+      Object.keys(patch || {}).filter((key) => PROFILE_PROTECTED_FIELDS.includes(key));
+
+    const isSafeProfileImageUrl = (value) => {
+      const raw = String(value || '').trim();
+      if (!raw) return true;
+      if (raw.length > 300000) return false;
+      if (raw.startsWith('/images/')) {
+        return !raw.includes('..') && raw.length <= 500;
+      }
+      if (/^data:image\/(jpeg|png|webp|gif);base64,[a-z0-9+/=\s]+$/i.test(raw)) {
+        return raw.length <= 300000;
+      }
+      try {
+        const parsed = new URL(raw);
+        return parsed.protocol === 'https:' && !parsed.username && !parsed.password && raw.length <= 1000;
+      } catch {
+        return false;
+      }
+    };
+
+    const validateProfileName = (value) => {
+      const name = String(value ?? '').trim();
+      if (!name) return { ok: false, message: 'Name is required.' };
+      if (name.length < 2) return { ok: false, message: 'Name must be at least 2 characters.' };
+      if (name.length > PROFILE_NAME_MAX) {
+        return { ok: false, message: `Name must be ${PROFILE_NAME_MAX} characters or fewer.` };
+      }
+      return { ok: true, value: name };
+    };
+
+    const validateProfilePhone = (value, label = 'Phone number') => {
+      const phone = String(value ?? '').trim();
+      if (!phone) return { ok: true, value: '' };
+      if (!PROFILE_PHONE_PATTERN.test(phone)) {
+        return { ok: false, message: `${label} must be 6-20 digits and may include +, -, spaces or parentheses.` };
+      }
+      return { ok: true, value: phone };
+    };
+
+    const validateProfileAddress = (value) => {
+      const address = String(value ?? '').trim();
+      if (address.length > PROFILE_ADDRESS_MAX) {
+        return { ok: false, message: `Address must be ${PROFILE_ADDRESS_MAX} characters or fewer.` };
+      }
+      return { ok: true, value: address };
+    };
+
+    const validateProfileImage = (value, label = 'Profile photo') => {
+      const url = String(value ?? '').trim();
+      if (!isSafeProfileImageUrl(url)) {
+        return { ok: false, message: `${label} must be an uploaded https image or a CaterPro image path.` };
+      }
+      return { ok: true, value: url };
     };
 
     const categoryKeyForPackage = (pkg) => String(pkg.categoryId || pkg.category || '');
@@ -983,7 +1074,17 @@ async function run() {
       },
     });
 
-    app.post('/api/upload', verifyToken, upload.single('image'), async (req, res) => {
+    const handleSingleImageUpload = (req, res, next) => {
+      upload.single('image')(req, res, (error) => {
+        if (!error) return next();
+        if (error.code === 'LIMIT_FILE_SIZE') {
+          return res.status(400).send({ message: 'Image must be 5 MB or smaller.' });
+        }
+        return res.status(400).send({ message: error.message || 'Invalid image upload.' });
+      });
+    };
+
+    app.post('/api/upload', verifyToken, handleSingleImageUpload, async (req, res) => {
       try {
         const file = req.file;
         if (!file) {
@@ -1005,15 +1106,19 @@ async function run() {
           body: formData,
         });
 
-        const data = await imgbbRes.json();
+        const data = await imgbbRes.json().catch(() => ({}));
 
-        if (!imgbbRes.ok || !data.success) {
+        if (!imgbbRes.ok || !data.success || !data.data?.url) {
           console.error('[upload] ImgBB failed:', data.error?.message || imgbbRes.status);
           return res.status(502).send({ message: 'Image upload failed. Please try again.' });
         }
 
-        const imageUrl = data.data.url;
-        console.log(`[upload] uploaded image for user ${req.user?.id}: ${imageUrl}`);
+        const imageUrl = String(data.data.url).trim();
+        if (!/^https:\/\//i.test(imageUrl)) {
+          console.error('[upload] ImgBB returned an unexpected URL scheme');
+          return res.status(502).send({ message: 'Image upload failed. Please try again.' });
+        }
+        console.log(`[upload] uploaded image for user ${req.user?.id}`);
         return res.status(200).send({ success: true, url: imageUrl });
       } catch (error) {
         console.error('[upload] failed:', error);
@@ -2756,16 +2861,50 @@ async function run() {
     // ---------------------------------------------------------
     app.patch('/api/profile', verifyToken, async (req, res) => {
       try {
+        const parsed = readProfilePatch(req.body);
+        if (!parsed.ok) return res.status(400).send({ message: parsed.message });
+        const { patch } = parsed;
+        if (findProtectedProfileFields(patch).length > 0) {
+          return res.status(400).send({
+            message: 'You cannot change role, account status, permissions or identity fields from your profile.',
+          });
+        }
+
+        // The profile is always resolved from the authenticated session, never
+        // from an id/email supplied by the client.
         const authUser = await findAuthUserByEmail(req.user.email);
         const appUser = await findAppUserByEmail(req.user.email);
+        if (!authUser && !appUser) {
+          return res.status(404).send({ message: 'Profile not found.' });
+        }
         const email = authUser?.email || appUser?.email || req.user.email;
-        const patch = req.body || {};
 
-        const name = patch.name !== undefined ? String(patch.name).trim() : (authUser?.name || appUser?.name || '');
-        if (!name) return res.status(400).send({ message: 'Name is required' });
-        const phone = patch.phone !== undefined ? String(patch.phone).trim() : (authUser?.phone || appUser?.phone || '');
-        const address = patch.address !== undefined ? String(patch.address).trim() : (appUser?.address || appUser?.businessAddress || '');
-        const avatar = patch.avatar !== undefined ? String(patch.avatar).trim() : (authUser?.image || appUser?.avatar || appUser?.image || '');
+        const nameResult = validateProfileName(
+          patch.name !== undefined ? patch.name : (authUser?.name || appUser?.name || '')
+        );
+        if (!nameResult.ok) return res.status(400).send({ message: nameResult.message });
+
+        const phoneResult = validateProfilePhone(
+          patch.phone !== undefined ? patch.phone : (authUser?.phone || appUser?.phone || '')
+        );
+        if (!phoneResult.ok) return res.status(400).send({ message: phoneResult.message });
+
+        const addressResult = validateProfileAddress(
+          patch.address !== undefined ? patch.address : (appUser?.address || appUser?.businessAddress || '')
+        );
+        if (!addressResult.ok) return res.status(400).send({ message: addressResult.message });
+
+        const avatarResult = validateProfileImage(
+          patch.avatar !== undefined
+            ? patch.avatar
+            : (authUser?.image || appUser?.avatar || appUser?.image || '')
+        );
+        if (!avatarResult.ok) return res.status(400).send({ message: avatarResult.message });
+
+        const name = nameResult.value;
+        const phone = phoneResult.value;
+        const address = addressResult.value;
+        const avatar = avatarResult.value;
 
         const now = new Date();
         if (authUser) {
@@ -2814,27 +2953,119 @@ async function run() {
 
     app.patch('/api/manager/profile', verifyToken, verifyRole(['manager']), async (req, res) => {
       try {
+        const parsed = readProfilePatch(req.body);
+        if (!parsed.ok) return res.status(400).send({ message: parsed.message });
+        const { patch } = parsed;
+        if (findProtectedProfileFields(patch).length > 0) {
+          return res.status(400).send({
+            message: 'You cannot change role, account status, permissions or identity fields from your profile.',
+          });
+        }
+
+        // Managers can only edit the profile linked to their authenticated email.
         const authUser = await findAuthUserByEmail(req.user.email);
         const appUser = await findAppUserByEmail(req.user.email);
+        if (!authUser && !appUser) {
+          return res.status(404).send({ message: 'Manager profile not found.' });
+        }
         const email = authUser?.email || appUser?.email || req.user.email;
-        const patch = req.body || {};
 
-        const name = patch.name !== undefined ? String(patch.name).trim() : (appUser?.name || authUser?.name || '');
-        if (!name) return res.status(400).send({ message: 'Manager name is required' });
-        const phone = patch.phone !== undefined ? String(patch.phone).trim() : (appUser?.phone || authUser?.phone || '');
-        const avatar = patch.avatar !== undefined ? String(patch.avatar).trim() : (appUser?.avatar || appUser?.image || authUser?.image || '');
+        const nameResult = validateProfileName(
+          patch.name !== undefined ? patch.name : (appUser?.name || authUser?.name || '')
+        );
+        if (!nameResult.ok) return res.status(400).send({ message: nameResult.message });
 
+        const phoneResult = validateProfilePhone(
+          patch.phone !== undefined ? patch.phone : (appUser?.phone || authUser?.phone || ''),
+          'Personal phone'
+        );
+        if (!phoneResult.ok) return res.status(400).send({ message: phoneResult.message });
+        if (patch.phone !== undefined && !phoneResult.value) {
+          return res.status(400).send({ message: 'Personal phone is required.' });
+        }
+
+        const avatarResult = validateProfileImage(
+          patch.avatar !== undefined
+            ? patch.avatar
+            : (appUser?.avatar || appUser?.image || authUser?.image || '')
+        );
+        if (!avatarResult.ok) return res.status(400).send({ message: avatarResult.message });
+
+        const businessName = patch.businessName !== undefined
+          ? String(patch.businessName ?? '').trim()
+          : (appUser?.businessName || '');
+        if (patch.businessName !== undefined) {
+          if (businessName.length < 3) {
+            return res.status(400).send({ message: 'Business name must be at least 3 characters.' });
+          }
+          if (businessName.length > 120) {
+            return res.status(400).send({ message: 'Business name must be 120 characters or fewer.' });
+          }
+        }
+
+        const businessDescription = patch.businessDescription !== undefined
+          ? String(patch.businessDescription ?? '').trim()
+          : (appUser?.businessDescription || '');
+        if (patch.businessDescription !== undefined) {
+          if (businessDescription.length < 20) {
+            return res.status(400).send({ message: 'Business description must be at least 20 characters.' });
+          }
+          if (businessDescription.length > 2000) {
+            return res.status(400).send({ message: 'Business description must be 2000 characters or fewer.' });
+          }
+        }
+
+        const businessAddress = patch.businessAddress !== undefined
+          ? String(patch.businessAddress ?? '').trim()
+          : (appUser?.businessAddress || appUser?.address || '');
+        if (patch.businessAddress !== undefined) {
+          if (businessAddress.length < 4) {
+            return res.status(400).send({ message: 'Business address must be at least 4 characters.' });
+          }
+          if (businessAddress.length > PROFILE_ADDRESS_MAX) {
+            return res.status(400).send({ message: `Business address must be ${PROFILE_ADDRESS_MAX} characters or fewer.` });
+          }
+        }
+
+        const contactNumber = patch.contactNumber !== undefined
+          ? String(patch.contactNumber ?? '').trim()
+          : (appUser?.contactNumber || phoneResult.value);
+        const contactResult = validateProfilePhone(contactNumber, 'Business contact number');
+        if (!contactResult.ok) return res.status(400).send({ message: contactResult.message });
+        if (patch.contactNumber !== undefined && !contactResult.value) {
+          return res.status(400).send({ message: 'Business contact number is required.' });
+        }
+
+        const responseTime = patch.responseTime !== undefined
+          ? String(patch.responseTime ?? '').trim()
+          : (appUser?.responseTime || '');
+        if (responseTime.length > 50) {
+          return res.status(400).send({ message: 'Response time must be 50 characters or fewer.' });
+        }
+
+        const businessImage = patch.businessImage !== undefined
+          ? String(patch.businessImage ?? '').trim()
+          : (appUser?.businessImage || '');
+        if (patch.businessImage !== undefined && !businessImage) {
+          return res.status(400).send({ message: 'Business cover image is required.' });
+        }
+        const businessImageResult = validateProfileImage(businessImage, 'Business cover image');
+        if (!businessImageResult.ok) return res.status(400).send({ message: businessImageResult.message });
+
+        const name = nameResult.value;
+        const phone = phoneResult.value;
+        const avatar = avatarResult.value;
         const managerFields = {
           name,
           phone,
           avatar,
           image: avatar,
-          businessName: patch.businessName !== undefined ? String(patch.businessName).trim() : (appUser?.businessName || ''),
-          businessDescription: patch.businessDescription !== undefined ? String(patch.businessDescription).trim() : (appUser?.businessDescription || ''),
-          businessAddress: patch.businessAddress !== undefined ? String(patch.businessAddress).trim() : (appUser?.businessAddress || appUser?.address || ''),
-          contactNumber: patch.contactNumber !== undefined ? String(patch.contactNumber).trim() : (appUser?.contactNumber || phone),
-          responseTime: patch.responseTime !== undefined ? String(patch.responseTime).trim() : (appUser?.responseTime || ''),
-          businessImage: patch.businessImage !== undefined ? String(patch.businessImage).trim() : (appUser?.businessImage || ''),
+          businessName,
+          businessDescription,
+          businessAddress,
+          contactNumber: contactResult.value,
+          responseTime,
+          businessImage: businessImageResult.value,
           updatedAt: new Date(),
         };
 
@@ -2998,7 +3229,9 @@ ${history.map((m) => `${m.role}: ${m.content}`).join('\n')}`;
           history: getChatHistory(historyKey),
         });
       } catch (error) {
-        console.error('[chat][POST] failed:', error);
+        const errText = error instanceof Error ? error.stack || error.message : String(error);
+        fs.appendFileSync('F:/HTML FILE/b14/Assignment-10/catering-pro server/debug-chat.log', `[${new Date().toISOString()}] [chat][POST] failed:\n${errText}\n\n`);
+        console.error('[chat][POST] failed:', errText);
         return res.status(500).send({ message: 'AI chat failed. Please try again later.' });
       }
     });

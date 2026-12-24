@@ -1,0 +1,27 @@
+[2026-12-24T06:51:19.492Z] [chat][POST] failed:
+ApiError: {"error":{"code":404,"message":"models/gemini-1.5 is not found for API version v1, or is not supported for generateContent. Call ModelService.ListModels to see the list of available models and their supported methods.","status":"NOT_FOUND"}}
+    at throwErrorIfNotOK (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25439:30)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25104:13
+    at async Models.generateContentWithContinuation (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27361:30)
+    at async Models.generateContent (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27025:24)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/index.js:3217:24
+
+[2026-12-24T06:51:37.146Z] [chat][POST] failed:
+ApiError: {"error":{"code":404,"message":"models/gemini-1.5-flash is not found for API version v1, or is not supported for generateContent. Call ModelService.ListModels to see the list of available models and their supported methods.","status":"NOT_FOUND"}}
+    at throwErrorIfNotOK (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25439:30)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25104:13
+    at async Models.generateContentWithContinuation (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27361:30)
+    at async Models.generateContent (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27025:24)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/index.js:3217:24
+
+[2026-12-24T06:52:02.021Z] [chat][POST] failed:
+ApiError: {"error":{"code":404,"message":"models/gemini-pro is not found for API version v1, or is not supported for generateContent. Call ModelService.ListModels to see the list of available models and their supported methods.","status":"NOT_FOUND"}}
+    at throwErrorIfNotOK (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25439:30)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25104:13
+    at async Models.generateContentWithContinuation (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27361:30)
+    at async Models.generateContent (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27025:24)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/index.js:3217:24
+
