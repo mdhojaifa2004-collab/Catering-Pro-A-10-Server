@@ -116,7 +116,7 @@ async function run() {
     // The API key never leaves this process; it is never sent to the frontend.
     // ---------------------------------------------------------
     const geminiKey = process.env.GEMINI_API_KEY;
-    const geminiModel = process.env.GEMINI_AI_MODEL || 'gemini-2.5-flash';
+    const geminiModel = process.env.GEMINI_AI_MODEL || 'gemma-4-26b-a4b-it';
     let ai = null;
     if (geminiKey) {
       try {
@@ -3836,12 +3836,11 @@ LIVE CONTEXT DATA (JSON — real MongoDB data scoped to this user's verified rol
 ${JSON.stringify(context)}`;
     };
 
-    // Gemini 3 models accept a low thinking level, which keeps short answers
-    // responsive; older models use their default thinking behavior.
+    // Gemma 4 on the Google AI API does not accept thinking config parameters
+    // (e.g. thinkingLevel returns 400 INVALID_ARGUMENT), so omit them.
     const chatGenerationConfig = {
       maxOutputTokens: 800,
       temperature: 0.3,
-      ...(/gemini-3/i.test(geminiModel) ? { thinkingConfig: { thinkingLevel: 'LOW' } } : {}),
     };
 
     // Gemini occasionally returns a transient 503 (high demand) before any
