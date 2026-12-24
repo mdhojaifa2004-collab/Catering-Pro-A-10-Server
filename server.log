@@ -116,3 +116,4 @@ Server is running on port 5000
 [auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
 [auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
 [auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
