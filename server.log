@@ -108,3 +108,4 @@ Server is running on port 5000
     at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/index.js:3217:24
 [auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
 [auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
