@@ -13,7 +13,7 @@ const PORT = Number(process.env.TEST_PORT || 5070);
 const BASE = `http://127.0.0.1:${PORT}`;
 // The configured gemini-3.5-flash daily quota was consumed by the baseline
 // measurements, so remaining functional checks use the documented fallback.
-const TEST_MODEL = process.env.TEST_GEMINI_MODEL || 'gemini-2.5-flash';
+const TEST_MODEL = process.env.TEST_GEMINI_MODEL || 'gemini-3.5-flash-lite';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const client = new MongoClient(
   `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASS}@cluster0.wjo89lz.mongodb.net/?retryWrites=true&w=majority`
