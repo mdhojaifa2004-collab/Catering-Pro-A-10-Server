@@ -1,2 +1,13 @@
 node_modules
 .env
+.env.*
+!.env.example
+
+# Logs and temporary debug artifacts
+*.log
+*.out
+dbcheck.txt
+
+# Local credential/session helper scripts
+get-token.*
+dump-sessions.*

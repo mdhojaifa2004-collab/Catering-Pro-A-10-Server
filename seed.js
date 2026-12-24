@@ -3,16 +3,17 @@ dns.setServers(['8.8.8.8', '8.8.4.4']);
 
 import { MongoClient } from 'mongodb';
 import dotenv from 'dotenv';
+import { resolveMongoConfig } from './mongo-config.js';
 
 dotenv.config();
 
-const uri = `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASS}@cluster0.wjo89lz.mongodb.net/?retryWrites=true&w=majority`;
-const client = new MongoClient(uri);
+const mongoConfig = resolveMongoConfig();
+const client = new MongoClient(mongoConfig.uri);
 
 async function seedData() {
   try {
     await client.connect();
-    const db = client.db("catering-pro");
+    const db = client.db(mongoConfig.dbName);
     const packagesCollection = db.collection("packages");
 
     const samplePackage = {

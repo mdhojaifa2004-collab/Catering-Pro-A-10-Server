@@ -1,6 +1,5 @@
 import dns from 'node:dns';
 import dnsPromises from 'node:dns/promises';
-import fs from 'node:fs';
 const DNS_SERVERS = ['8.8.8.8', '8.8.4.4'];
 dns.setServers(DNS_SERVERS);
 dnsPromises.setServers(DNS_SERVERS); // MongoDB SRV lookups use dns/promises // DNS ইস্যু হ্যান্ডেল করার জন্য
@@ -21,6 +20,12 @@ import {
 } from './payment-security.js';
 import { GoogleGenAI } from '@google/genai';
 import { CATERPRO_ROLE_KNOWLEDGE } from './chat-knowledge.js';
+import { resolveMongoConfig } from './mongo-config.js';
+import {
+  escapeRegex,
+  isBookingOwnedByManager,
+  parsePackageListParams,
+} from './security-utils.js';
 
 dotenv.config();
 
@@ -90,15 +95,15 @@ app.use(rateLimiter);
 
 const port = process.env.PORT || 5000;
 
-// MongoDB কানেকশন স্ট্রিং
-const uri = `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASS}@cluster0.wjo89lz.mongodb.net/?retryWrites=true&w=majority`;
-const client = new MongoClient(uri);
+// MongoDB connection settings come from environment variables only.
+const mongoConfig = resolveMongoConfig();
+const client = new MongoClient(mongoConfig.uri);
 
 async function run() {
   try {
     // ডাটাবেস কানেকশন
     // Atlas এর ক্ষেত্রে await client.connect() অনেক সময় অপশনাল, তবে দিয়ে রাখা ভালো
-    const db = client.db("catering-pro");
+    const db = client.db(mongoConfig.dbName);
     const packagesCollection = db.collection("packages");
     const bookingsCollection = db.collection("bookings");
     const usersCollection = db.collection("users");
@@ -232,7 +237,6 @@ async function run() {
       return Number.isNaN(date.getTime()) ? null : date.toISOString();
     };
     const toIsoDateOrNow = (value) => toIsoDate(value) || new Date().toISOString();
-    const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const slugify = (value) => String(value || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
 
     const findAppUserByEmail = (email) => {
@@ -573,7 +577,7 @@ async function run() {
       if (viewerRole === 'admin') {
         scopedBookingDocs = bookingDocs;
       } else if (viewerRole === 'manager') {
-        scopedBookingDocs = bookingDocs.filter((booking) => String(booking.managerId || '') === viewerManagerId);
+        scopedBookingDocs = bookingDocs.filter((booking) => isBookingOwnedByManager(booking, viewerManagerId));
       } else if (viewer) {
         scopedBookingDocs = bookingDocs.filter((booking) => String(booking.customerEmail || '').toLowerCase() === viewerEmail);
       }
@@ -851,6 +855,8 @@ async function run() {
         if (!authManager) return null;
         appManager = await findAppUserByEmail(authManager.email);
         if (!appManager) {
+          if (resolveRoleForAccount(authManager, null) !== 'manager') return null;
+          if (resolveStatusForAccount(authManager, null) !== 'active') return null;
           return {
             managerId: authManager._id.toString(),
             managerName: authManager.businessName || authManager.name || authManager.email,
@@ -859,6 +865,7 @@ async function run() {
       }
       authManager = authManager || (await findAuthUserByEmail(appManager.email));
       if (resolveRoleForAccount(authManager, appManager) !== 'manager') return null;
+      if (resolveStatusForAccount(authManager, appManager) !== 'active') return null;
       return {
         managerId: appManager._id.toString(),
         managerName: appManager.businessName || appManager.name || appManager.email,
@@ -929,9 +936,8 @@ async function run() {
     // Task 1: Advanced Search, Filter, Sort & Pagination
     // ---------------------------------------------------------
     app.get('/api/packages', optionalAuth, async (req, res) => {
-      const { search, category, minPrice, maxPrice, sort } = req.query;
-      const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-      const limit = Math.max(1, parseInt(req.query.limit, 10) || 10);
+      const { category, minPrice, maxPrice, sort } = req.query;
+      const { page, limit, search } = parsePackageListParams(req.query);
 
       const publishedFilter = { status: { $regex: '^published$', $options: 'i' } };
       let visibilityFilter = publishedFilter;
@@ -944,9 +950,9 @@ async function run() {
 
       let query = { ...visibilityFilter };
 
-      // ১. সার্চ (নাম দিয়ে)
+      // ১. সার্চ (নাম দিয়ে) — escaped to prevent regex injection.
       if (search) {
-        query.name = { $regex: search, $options: 'i' };
+        query.name = { $regex: escapeRegex(search), $options: 'i' };
       }
 
       // ২. ফিল্টার (ক্যাটাগরি দিয়ে)
@@ -1282,7 +1288,7 @@ async function run() {
         } else if (req.user.role === 'manager') {
           const appUser = await findAppUserByEmail(req.user.email);
           const managerId = managerIdForRequest(req, appUser);
-          visible = allBookings.filter((b) => String(b.managerId || '') === managerId);
+          visible = allBookings.filter((b) => isBookingOwnedByManager(b, managerId));
         }
         res.send({ bookings: visible.map((b) => serializeBooking(b, emailMap)) });
       } catch (error) {
@@ -1325,14 +1331,13 @@ async function run() {
         const pricePerPerson = Number(cateringPackage.pricePerPerson) || 0;
         const totalAmount = pricePerPerson * guests;
 
-        // Assign a manager if the package has one, otherwise the first manager available
-        let assignedManagerId = cateringPackage.managerId ? String(cateringPackage.managerId) : '';
-        if (!assignedManagerId) {
-          const anyMgr = await usersCollection.findOne({ role: 'manager' });
-          if (anyMgr) {
-            const authForMgr = await findAuthUserByEmail(anyMgr.email);
-            assignedManagerId = managerRecordId(anyMgr, authForMgr);
-          }
+        // Only the package's assigned active manager owns the new booking.
+        // Packages without an active manager stay unassigned; manager decisions
+        // on unassigned bookings are rejected.
+        let assignedManagerId = '';
+        if (cateringPackage.managerId) {
+          const assignment = await findManagerAssignment(cateringPackage.managerId);
+          if (assignment) assignedManagerId = assignment.managerId;
         }
 
         const newBooking = {
@@ -1388,8 +1393,11 @@ async function run() {
       if (userRole === 'customer' && String(booking.customerEmail || '').toLowerCase() !== viewerEmail) {
         return res.status(403).send({ message: 'Forbidden access to this booking' });
       }
-      if (userRole === 'manager' && String(booking.managerId || '') !== managerIdForRequest(req, appUser)) {
-        return res.status(403).send({ message: 'Forbidden access to this booking' });
+      if (userRole === 'manager') {
+        const managerId = managerIdForRequest(req, appUser);
+        if (!isBookingOwnedByManager(booking, managerId)) {
+          return res.status(403).send({ message: 'Forbidden access to this booking' });
+        }
       }
 
       const emailMap = await authIdMap();
@@ -1403,16 +1411,24 @@ async function run() {
         if (!bookingId) return res.status(400).send({ message: 'Invalid booking id' });
         const booking = await bookingsCollection.findOne({ _id: bookingId });
         if (!booking) return res.status(404).send({ message: 'Booking not found' });
-        if (String(booking.customerEmail || '').toLowerCase() !== String(req.user.email || '').toLowerCase()) {
+        const customerEmail = String(req.user.email || '');
+        if (String(booking.customerEmail || '').toLowerCase() !== customerEmail.toLowerCase()) {
           return res.status(403).send({ message: 'You can only cancel your own booking.' });
         }
         if (normalizeBookingStatus(booking.status) !== 'pending') {
           return res.status(400).send({ message: 'Only pending requests can be cancelled.' });
         }
-        await bookingsCollection.updateOne(
-          { _id: bookingId },
+        const updateResult = await bookingsCollection.updateOne(
+          {
+            _id: bookingId,
+            customerEmail: { $regex: `^${escapeRegex(customerEmail)}$`, $options: 'i' },
+            status: booking.status,
+          },
           { $set: { status: 'cancelled', updatedAt: new Date() } }
         );
+        if (updateResult.matchedCount === 0) {
+          return res.status(409).send({ message: 'Booking status changed. Please refresh and try again.' });
+        }
         const updated = await bookingsCollection.findOne({ _id: bookingId });
         res.send({
           success: true,
@@ -2658,7 +2674,7 @@ async function run() {
 
         const appUser = await findAppUserByEmail(req.user.email);
         const managerId = managerIdForRequest(req, appUser);
-        if (booking.managerId && String(booking.managerId) !== managerId) {
+        if (!isBookingOwnedByManager(booking, managerId)) {
           return res.status(403).send({ message: 'Forbidden: You do not manage this booking' });
         }
 
@@ -2667,9 +2683,16 @@ async function run() {
         }
 
         const result = await bookingsCollection.updateOne(
-          { _id: bookingId },
+          {
+            _id: bookingId,
+            managerId: booking.managerId,
+            status: booking.status,
+          },
           { $set: { status: normalized, updatedAt: new Date() } }
         );
+        if (result.matchedCount === 0) {
+          return res.status(409).send({ message: 'Booking status changed or ownership was updated. Please refresh and try again.' });
+        }
         const updated = await bookingsCollection.findOne({ _id: bookingId });
         res.send({
           success: true,
@@ -2693,7 +2716,7 @@ async function run() {
 
         const appUser = await findAppUserByEmail(req.user.email);
         const managerId = managerIdForRequest(req, appUser);
-        if (String(booking.managerId || '') !== managerId) {
+        if (!isBookingOwnedByManager(booking, managerId)) {
           return res.status(403).send({ message: 'Forbidden: You do not manage this booking' });
         }
 
@@ -2708,10 +2731,17 @@ async function run() {
           return res.status(400).send({ message: 'This event can no longer be advanced.' });
         }
 
-        await bookingsCollection.updateOne(
-          { _id: bookingId },
+        const updateResult = await bookingsCollection.updateOne(
+          {
+            _id: bookingId,
+            managerId: booking.managerId,
+            status: booking.status,
+          },
           { $set: { status: transition.next, updatedAt: new Date() } }
         );
+        if (updateResult.matchedCount === 0) {
+          return res.status(409).send({ message: 'Booking status changed or ownership was updated. Please refresh and try again.' });
+        }
         const updated = await bookingsCollection.findOne({ _id: bookingId });
         res.send({
           success: true,
@@ -3855,14 +3885,6 @@ ${JSON.stringify(context)}`;
 
     const logChatError = (label, error) => {
       const errText = error instanceof Error ? error.stack || error.message : String(error);
-      try {
-        fs.appendFileSync(
-          'F:/HTML FILE/b14/Assignment-10/catering-pro server/debug-chat.log',
-          `[${new Date().toISOString()}] ${label} failed:\n${errText}\n\n`
-        );
-      } catch {
-        // Logging must never mask the original chat error.
-      }
       console.error(`${label} failed:`, errText);
     };
 
