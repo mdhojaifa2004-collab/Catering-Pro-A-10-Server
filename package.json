@@ -16,6 +16,7 @@
   "main": "index.js",
   "scripts": {
     "dev": "node index.js",
+    "start": "node index.js",
     "test": "node --test tests/p0-security.test.mjs"
   },
   "keywords": [],

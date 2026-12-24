@@ -41,7 +41,6 @@ const allowedOrigins = (
   .split(',')
   .map((origin) => origin.trim())
   .filter(Boolean);
-console.log('DEBUG CORS allowedOrigins:', allowedOrigins);
 
 const isSslCommerzOrigin = (origin) =>
   /^https:\/\/([a-z0-9-]+\.)*sslcommerz\.com$/i.test(String(origin || ''));

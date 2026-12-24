@@ -11,3 +11,5 @@ dbcheck.txt
 # Local credential/session helper scripts
 get-token.*
 dump-sessions.*
+
+.vercel
