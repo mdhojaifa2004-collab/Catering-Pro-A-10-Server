@@ -3549,9 +3549,9 @@ async function run() {
       'taka', 'tk', 'dam', 'daam', 'khabar', 'khawa', 'khete', 'biye', 'biyer', 'holud', 'mehedi',
       'gaye', 'shob', 'sob', 'ekhon', 'ajke', 'agami', 'jon', 'lok', 'manush', 'bhalo', 'valo',
       'beshi', 'kom', 'shasta', 'sasto', 'dekhte', 'dekhabe', 'bolen', 'kotha', 'prosno', 'sahajjo',
-      'shahajjo', 'theke', 'jonno', 'kobe', 'kokhon', 'kon', 'kono', 'kichu', 'kichhu', 'er', 'o',
-      'kine', 'kinbo', 'kinte', 'dibo', 'dite', 'pai', 'paini', 'parbo', 'pare', 'para', 'jay',
-      'jabe', 'hoyna', 'hoyni', 'koray', 'koraite', 'din', 'rate',
+      'shahajjo', 'theke', 'jonno', 'kobe', 'kokhon', 'kon', 'kono', 'kichu', 'kichhu', 'dey',
+      'dichhe', 'dibe', 'kine', 'kinbo', 'kinte', 'dibo', 'paini', 'parbo', 'jabe', 'hoyna',
+      'hoyni', 'koray', 'koraite', 'din',
     ]);
     const CHAT_BENGALI_SCRIPT_PATTERN = /[\u0980-\u09FF]/;
 
