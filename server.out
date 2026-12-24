@@ -1,0 +1,10 @@
+◇ injected env (13) from .env
+DEBUG CORS allowedOrigins: [
+  'http://localhost:3003',
+  'http://127.0.0.1:3003',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000'
+]
+Database connected successfully!
+Google AI client initialized successfully.
+Server is running on port 5000

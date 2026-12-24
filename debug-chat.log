@@ -25,3 +25,21 @@ ApiError: {"error":{"code":404,"message":"models/gemini-pro is not found for API
     at async Models.generateContent (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27025:24)
     at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/index.js:3217:24
 
+[2026-12-24T07:20:43.728Z] [chat][POST] failed:
+ApiError: {"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.","status":"UNAVAILABLE"}}
+    at throwErrorIfNotOK (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25439:30)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25104:13
+    at async Models.generateContentWithContinuation (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27361:30)
+    at async Models.generateContent (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27025:24)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/index.js:3217:24
+
+[2026-12-24T07:40:09.913Z] [chat][POST] failed:
+ApiError: {"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.","status":"UNAVAILABLE"}}
+    at throwErrorIfNotOK (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25439:30)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25104:13
+    at async Models.generateContentWithContinuation (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27361:30)
+    at async Models.generateContent (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27025:24)
+    at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/index.js:3576:24
+

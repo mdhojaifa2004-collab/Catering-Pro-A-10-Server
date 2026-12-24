@@ -8,10 +8,34 @@ DEBUG CORS allowedOrigins: [
 Database connected successfully!
 Google AI client initialized successfully.
 Server is running on port 5000
-[chat][POST] failed: ApiError: {"error":{"code":404,"message":"models/gemini-pro is not found for API version v1, or is not supported for generateContent. Call ModelService.ListModels to see the list of available models and their supported methods.","status":"NOT_FOUND"}}
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[chat][POST] failed: ApiError: {"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.","status":"UNAVAILABLE"}}
     at throwErrorIfNotOK (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25439:30)
     at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
     at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:25104:13
     at async Models.generateContentWithContinuation (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27361:30)
     at async Models.generateContent (file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/node_modules/@google/genai/dist/node/index.mjs:27025:24)
     at async file:///F:/HTML%20FILE/b14/Assignment-10/catering-pro%20server/index.js:3217:24
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
+[auth] Role mismatch for samihasan@gmail.com: user.role=admin, users.role=manager
