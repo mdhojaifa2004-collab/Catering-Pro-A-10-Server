@@ -22,6 +22,11 @@ import { GoogleGenAI } from '@google/genai';
 import { CATERPRO_ROLE_KNOWLEDGE } from './chat-knowledge.js';
 import { resolveMongoConfig } from './mongo-config.js';
 import {
+  resolveAllowedOrigins,
+  resolveBackendOrigin,
+  resolveFrontendOrigin,
+} from './deployment-config.js';
+import {
   escapeRegex,
   isBookingOwnedByManager,
   parsePackageListParams,
@@ -33,14 +38,7 @@ const app = express();
 
 // The Next.js app runs on a different origin/port, so allow it to send
 // credentialed requests (cookies/Authorization headers) to this API.
-const allowedOrigins = (
-  process.env.CORS_ORIGINS ||
-  process.env.FRONTEND_URL ||
-  'http://localhost:3000,http://127.0.0.1:3000'
-)
-  .split(',')
-  .map((origin) => origin.trim())
-  .filter(Boolean);
+const allowedOrigins = resolveAllowedOrigins(process.env);
 
 const isSslCommerzOrigin = (origin) =>
   /^https:\/\/([a-z0-9-]+\.)*sslcommerz\.com$/i.test(String(origin || ''));
@@ -172,8 +170,8 @@ async function run() {
         const alg = getKeyAlg(key);
         const cryptoKey = await importJWK(publicKey, alg);
 
-        // Better Auth uses the baseURL as default issuer and audience
-        const baseURL = process.env.FRONTEND_URL || 'http://localhost:3000';
+        // Better Auth uses the frontend baseURL origin as issuer and audience.
+        const baseURL = resolveFrontendOrigin(process.env);
 
         const { payload } = await jwtVerify(token, cryptoKey, {
           issuer: baseURL,
@@ -1443,8 +1441,6 @@ async function run() {
     // ---------------------------------------------------------
     // SSLCommerz configuration & callback helpers
     // ---------------------------------------------------------
-    const toPublicUrl = (value, fallback) => String(value || fallback).trim().replace(/\/+$/, '');
-
     const getSslczConfig = () => {
       const storeId = process.env.SSLCOMMERZ_STORE_ID;
       const storePass = process.env.SSLCOMMERZ_STORE_PASS || process.env.SSLCOMMERZ_STORE_PASSWORD;
@@ -1729,7 +1725,7 @@ async function run() {
         if (!txnId) txnId = `CP-TXN-${Date.now()}`;
 
         const sslcz = createGatewayClient(config);
-        const baseUrl = toPublicUrl(process.env.BACKEND_URL, 'http://localhost:5000');
+        const baseUrl = resolveBackendOrigin(process.env);
         const initData = {
           total_amount: amount,
           currency: 'BDT',
@@ -1828,7 +1824,7 @@ async function run() {
     // ---------------------------------------------------------
     // SSLCommerz payment callbacks
     // ---------------------------------------------------------
-    const frontendUrl = toPublicUrl(process.env.FRONTEND_URL, 'http://localhost:3000');
+    const frontendUrl = resolveFrontendOrigin(process.env);
     const redirectToFrontend = (res, path) => res.redirect(303, `${frontendUrl}${path}`);
     const buildSuccessPath = (bookingId, tranId) =>
       `/payment/success?bookingId=${encodeURIComponent(bookingId.toString())}&tran_id=${encodeURIComponent(tranId)}`;
