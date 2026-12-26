@@ -9,8 +9,6 @@ import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
 import dotenv from 'dotenv';
-import jwt from 'jsonwebtoken';
-import { importJWK, jwtVerify } from 'jose';
 import SSLCommerzPayment from 'sslcommerz-lts';
 import {
   evaluateFailedOrCancelledPayment,
@@ -31,6 +29,11 @@ import {
   isBookingOwnedByManager,
   parsePackageListParams,
 } from './security-utils.js';
+import {
+  createAuthMiddleware,
+  createResolveAuth,
+  resolveJwtVerificationConfig,
+} from './auth-security.js';
 
 dotenv.config();
 
@@ -131,61 +134,9 @@ async function run() {
       console.warn('GEMINI_API_KEY is not set; AI chat endpoint will be unavailable.');
     }
 
-    // ---------------------------------------------------------
-    // Better Auth JWT Verification using JWKS
-    // ---------------------------------------------------------
-    const ALG_BY_CURVE = {
-      Ed25519: "EdDSA",
-      "P-256": "ES256",
-      "P-521": "ES512"
-    };
-    const RSA_ALGS = ["RS256", "PS256"];
-
-    function getKeyAlg(key) {
-      if (key.alg) return key.alg;
-      const jwk = JSON.parse(key.publicKey);
-      if (jwk.kty === "RSA") {
-        return "RS256";
-      }
-      return (jwk.crv ? ALG_BY_CURVE[jwk.crv] : "EdDSA");
-    }
-
-    /**
-     * Verifies a Better Auth JWT token using the JWKS public keys from the database.
-     */
-    const verifyBetterAuthJWT = async (token) => {
-      try {
-        const parts = token.split('.');
-        if (parts.length !== 3) return null;
-
-        // Base64Url decode the header to find the kid
-        const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString());
-        const kid = header.kid;
-        if (!kid) return null;
-
-        const key = await jwksCollection.findOne({ _id: kid });
-        if (!key) return null;
-
-        const publicKey = JSON.parse(key.publicKey);
-        const alg = getKeyAlg(key);
-        const cryptoKey = await importJWK(publicKey, alg);
-
-        // Better Auth uses the frontend baseURL origin as issuer and audience.
-        const baseURL = resolveFrontendOrigin(process.env);
-
-        const { payload } = await jwtVerify(token, cryptoKey, {
-          issuer: baseURL,
-          audience: baseURL,
-          algorithms: [alg]
-        });
-
-        if (!payload.sub) return null;
-        return payload;
-      } catch (error) {
-        console.error('Better Auth JWT verification failed:', error.message);
-        return null;
-      }
-    };
+    // Better Auth JWTs are verified through the JWKS helpers in auth-security.js.
+    // No shared-secret legacy fallback is accepted: stateless tokens must be
+    // cryptographically verified and pass issuer/audience/expiry checks.
 
     // Guarantee unique gateway transaction IDs at the database level.
     try {
@@ -207,7 +158,6 @@ async function run() {
     const CATEGORY_ICONS = ['heart', 'briefcase', 'cake', 'sun', 'home'];
     const BOOKING_STATUSES = ['pending', 'confirmed', 'preparation', 'in_progress', 'completed', 'rejected', 'cancelled'];
 
-    const normalizeAccountRole = (value) => (ROLE_VALUES.includes(value) ? value : 'customer');
     const normalizeAccountStatus = (value) => (['pending', 'inactive'].includes(value) ? value : 'active');
     const roleDisplayName = (role) => ({ customer: 'Customer', manager: 'Catering Manager', admin: 'Admin' }[role] || role);
     const normalizePackageStatus = (value) => {
@@ -637,184 +587,6 @@ async function run() {
     // ---------------------------------------------------------
     // Task 2: JWT Verification & RBAC (Security)
     // ---------------------------------------------------------
-    // Reads the Bearer token or Better Auth cookie and resolves the real user.
-    // Returns `{ error }` when the request has no valid active session.
-    const resolveAuth = async (req) => {
-      const authHeader = req.headers.authorization;
-      let token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-
-      // Fall back to the Better Auth session cookie when no bearer token is sent.
-      if (!token && req.headers.cookie) {
-        const cookies = Object.fromEntries(
-          req.headers.cookie.split(';').map((part) => {
-            const index = part.indexOf('=');
-            if (index === -1) return [part.trim(), ''];
-            return [part.slice(0, index).trim(), decodeURIComponent(part.slice(index + 1).trim())];
-          })
-        );
-        token = cookies['better-auth.session_token'] || cookies['__Secure-better-auth.session_token'] || null;
-      }
-
-      if (!token) {
-        return { error: { status: 401, message: 'Unauthorized access' } };
-      }
-
-      // 1) Verify a real Better Auth session stored in MongoDB.
-      // Bearer tokens are the raw session token; signed cookies contain `token.signature`.
-      const candidates = [token];
-      if (token.includes('.')) candidates.push(token.split('.')[0]);
-      let session = null;
-      for (const candidate of candidates) {
-        session = await authSessionsCollection.findOne({ token: candidate });
-        if (session) break;
-      }
-
-      if (session) {
-        if (new Date(session.expiresAt) <= new Date()) {
-          return { error: { status: 401, message: 'Session expired. Please sign in again.' } };
-        }
-        const authUser = await authUsersCollection.findOne({ _id: session.userId });
-        if (!authUser) {
-          return { error: { status: 401, message: 'Unauthorized access' } };
-        }
-        // Match by email case-insensitively so role/status stay in sync with `users`.
-        const appUser = await findAppUserByEmail(authUser.email);
-        const role = resolveRoleForAccount(authUser, appUser);
-        const status = resolveStatusForAccount(authUser, appUser);
-        if (status !== 'active') {
-          return {
-            error: {
-              status: 403,
-              message: status === 'pending'
-                ? 'Your manager account is pending admin approval'
-                : 'Your account has been deactivated. Please contact support.',
-            },
-          };
-        }
-        return {
-          session,
-          user: {
-            id: session.userId,
-            email: authUser.email,
-            name: authUser.name,
-            role,
-            status,
-            authRole: authUser.role || null,
-            appRole: appUser?.role || null,
-            appUserId: appUser?._id?.toString() || null,
-            businessName: authUser.businessName || appUser?.businessName || '',
-            phone: authUser.phone || appUser?.phone || '',
-            image: authUser.image || appUser?.image || '',
-          },
-        };
-      }
-
-      // 2) Verify Better Auth JWT via JWKS.
-      if (token.split('.').length === 3) {
-        const payload = await verifyBetterAuthJWT(token);
-        if (payload) {
-          const authUser = await authUsersCollection.findOne({ _id: toObjectId(payload.sub) });
-          if (authUser) {
-            const appUser = await findAppUserByEmail(authUser.email);
-            const role = resolveRoleForAccount(authUser, appUser);
-            const status = resolveStatusForAccount(authUser, appUser);
-            if (status !== 'active') {
-              return { error: { status: 403, message: 'Account is pending approval or deactivated' } };
-            }
-            return {
-              session: null,
-              user: {
-                id: authUser._id.toString(),
-                email: authUser.email,
-                name: authUser.name,
-                role,
-                status,
-                authRole: authUser.role || null,
-                appRole: appUser?.role || null,
-                appUserId: appUser?._id?.toString() || null,
-                businessName: authUser.businessName || appUser?.businessName || '',
-                phone: authUser.phone || appUser?.phone || '',
-                image: authUser.image || appUser?.image || '',
-              },
-            };
-          }
-        }
-      }
-
-      // 3) Legacy JWT compatibility for existing scripts/tools (Shared Secret).
-      try {
-        const decoded = jwt.verify(token, process.env.BETTER_AUTH_SECRET);
-        const appUser = await findAppUserByEmail(decoded.email);
-        const authUser = await findAuthUserByEmail(decoded.email);
-        const status = resolveStatusForAccount(authUser, appUser);
-        if (status !== 'active') {
-          return { error: { status: 403, message: 'Account is pending approval or deactivated' } };
-        }
-        return {
-          session: null,
-          user: {
-            id: decoded.id || appUser?._id?.toString() || authUser?._id?.toString() || '',
-            email: decoded.email,
-            name: appUser?.name || authUser?.name || decoded.name || decoded.email,
-            role: ROLE_VALUES.includes(authUser?.role) || ROLE_VALUES.includes(appUser?.role)
-              ? resolveRoleForAccount(authUser, appUser)
-              : normalizeAccountRole(decoded.role),
-            status,
-            authRole: authUser?.role || null,
-            appRole: appUser?.role || null,
-            appUserId: appUser?._id?.toString() || null,
-            businessName: appUser?.businessName || authUser?.businessName || '',
-            phone: appUser?.phone || authUser?.phone || '',
-            image: appUser?.image || authUser?.image || '',
-          },
-        };
-      } catch {
-        // A revoked Better Auth session or malformed token reaches this point
-        // after the database lookup fails, so treat it as an expired session.
-        return { error: { status: 401, message: 'Session expired or invalid. Please sign in again.' } };
-      }
-    };
-
-    const verifyToken = async (req, res, next) => {
-      try {
-        const result = await resolveAuth(req);
-        if (result.error) {
-          return res.status(result.error.status).send({ message: result.error.message });
-        }
-        req.user = result.user;
-        req.authSession = result.session;
-        return next();
-      } catch (error) {
-        console.error('verifyToken error:', error);
-        return res.status(401).send({ message: 'Unauthorized access' });
-      }
-    };
-
-    // Used by public read endpoints: attach the user when a valid session exists,
-    // otherwise continue as an anonymous visitor.
-    const optionalAuth = async (req, res, next) => {
-      try {
-        const result = await resolveAuth(req);
-        if (!result.error) {
-          req.user = result.user;
-          req.authSession = result.session;
-        }
-      } catch (error) {
-        console.warn('optionalAuth skipped invalid session:', error?.message || error);
-      }
-      return next();
-    };
-
-    // রোল ভেরিফাই করার জন্য মিডলওয়্যার
-    const verifyRole = (roles) => {
-      return (req, res, next) => {
-        if (!req.user || !roles.includes(req.user.role)) {
-          return res.status(403).send({ message: 'Forbidden: You do not have permission' });
-        }
-        next();
-      };
-    };
-
     const toObjectId = (id) => {
       try {
         if (!id || !ObjectId.isValid(id)) return null;
@@ -823,6 +595,19 @@ async function run() {
         return null;
       }
     };
+
+    // Reads the Bearer token or Better Auth cookie and resolves the real user.
+    // Returns `{ error }` when the request has no valid active session.
+    const resolveAuth = createResolveAuth({
+      authSessionsCollection,
+      authUsersCollection,
+      jwksCollection,
+      findAppUserByEmail,
+      toObjectId,
+      getJwtVerificationConfig: () => resolveJwtVerificationConfig(process.env),
+    });
+
+    const { verifyToken, optionalAuth, verifyRole } = createAuthMiddleware({ resolveAuth });
 
     // Logs the real authenticated identity for package writes so role/ownership
     // problems can be diagnosed from the API logs.
